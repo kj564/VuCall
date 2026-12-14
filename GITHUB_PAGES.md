@@ -1,38 +1,49 @@
 # VuCall — Deploy to GitHub Pages
 
-VuCall is a static site (Next.js `output: export`). Signaling goes through a
-**public MQTT broker over WebSocket** — no server process needed, so it runs on
-GitHub Pages.
+VuCall's frontend is a fully static Next.js export (`output: export`). GitHub
+Pages serves only HTML/CSS/JS assets; it does not run a Next.js server,
+database, or signaling process.
 
-## Quick deploy
+## Deploy
 
-1. **Push to GitHub** — push this repo to a GitHub repository.
-2. **Enable Pages** — repo → Settings → Pages → Source: **GitHub Actions**.
-3. **Push to `main`** — the `Deploy to GitHub Pages` workflow builds + deploys.
-4. **Open** — `https://<your-username>.github.io/<repo-name>/`
+1. Push the repository to GitHub.
+2. Enable **Settings → Pages → Source: GitHub Actions**.
+3. Push to `main`; the `Deploy to GitHub Pages` workflow builds and deploys.
+4. Open `https://<your-username>.github.io/<repo-name>/`.
 
-The `basePath` is auto-set to `/<repo-name>` in the workflow. For a **custom
-domain** or a `user.github.io` repo, set `NEXT_PUBLIC_BASE_PATH=` (empty) in
-the workflow env.
+The workflow sets `NEXT_PUBLIC_BASE_PATH=/<repo-name>`. For a custom domain or
+a user/organization root site, set it to an empty string.
 
-## Local build (test the export)
+## Local static-export check
 
 ```bash
 bun install
-bun run build      # produces ./out
-npx serve out       # preview locally
+bun run typecheck
+bun run lint
+NEXT_PUBLIC_BASE_PATH=/VuCall bun run build
 ```
 
-## Signaling
+The generated site is written to `./out`.
 
-The app connects to `wss://broker.emqx.io:8084/mqtt` (public EMQX broker) for
-signaling. For production, set `NEXT_PUBLIC_MQTT_URL` to your own broker
-(e.g. EMQX/Mosquitto with WSS) for reliability + privacy.
+## Media and signaling boundaries
 
-## Notes
+- Video/audio use WebRTC and prefer a direct peer-to-peer path. This is the
+  main lever for smooth calls and low Cloudflare cost: media should not be
+  relayed through Cloudflare when a direct path is available.
+- A TURN fallback may still be required on restrictive networks. If TURN
+  credentials are provided by a Cloudflare Worker, keep permanent credentials
+  server-side and expose only short-lived ICE configuration to the browser.
+- The current static build retains the existing MQTT-over-WebSocket signaling
+  fallback, lazy-loaded only when a call is joined. This is **not** the final
+  signaling architecture.
+- Final signaling hosting, call topology, and the exact end-to-end encryption
+  scope for messages/media are pending an architecture decision. In
+  particular, a standalone Rust signaling binary cannot be deployed to GitHub
+  Pages; an edge-compatible signaling design is required if signaling moves
+  to Cloudflare.
+- Camera and microphone require a secure context. GitHub Pages provides HTTPS.
 
-- The call is **P2P WebRTC** — media flows directly between the two browsers.
-- The MQTT broker only relays the signaling (offer/answer/ICE) — tiny payload.
-- Camera/mic require a **secure context** (HTTPS). GitHub Pages is HTTPS ✓.
-- The `socket.io` mini-service in `mini-services/` is no longer used for
-  signaling (kept for reference); MQTT replaced it for static hosting.
+## Public build-time variables
+
+See `.env.example`. Only public `NEXT_PUBLIC_*` values belong in the static
+build; never place secrets there.
