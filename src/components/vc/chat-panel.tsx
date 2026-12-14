@@ -1,7 +1,6 @@
 'use client'
 
 import { useEffect, useRef, useState, type FormEvent } from 'react'
-import { AnimatePresence, motion } from 'framer-motion'
 import { Send, X } from 'lucide-react'
 import type { ChatMessage } from '@/lib/signaling'
 import { cn } from '@/lib/utils'
@@ -66,17 +65,13 @@ export function ChatPanel({
     setText('')
   }
 
+  if (!open) return null
+
   return (
-    <AnimatePresence>
-      {open && (
-        <motion.div
+        <div
           role="complementary"
           aria-label="In-call chat"
-          initial={{ x: '100%' }}
-          animate={{ x: 0 }}
-          exit={{ x: '100%' }}
-          transition={{ type: 'spring', stiffness: 260, damping: 30 }}
-          className="pointer-events-auto absolute right-0 top-0 z-30 flex h-full w-full max-w-[100vw] flex-col border-l border-white/10 bg-black/70 backdrop-blur-md sm:w-80"
+          className="animate-vucall-slide-in pointer-events-auto absolute right-0 top-0 z-30 flex h-full w-full max-w-[100vw] flex-col border-l border-white/10 bg-black/70 backdrop-blur-md sm:w-80"
         >
           {/* Header */}
           <div className="flex items-center justify-between border-b border-white/10 px-3 py-3">
@@ -123,14 +118,12 @@ export function ChatPanel({
               type="submit"
               disabled={!text.trim()}
               aria-label="Kirim pesan"
-              className="flex size-9 items-center justify-center rounded-full bg-primary text-primary-foreground transition hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-40"
+              className="flex size-9 items-center justify-center rounded-full bg-[#0084ff] text-white transition hover:bg-[#0073e6] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0084ff] disabled:cursor-not-allowed disabled:opacity-40"
             >
               <Send className="size-4" />
             </button>
           </form>
-        </motion.div>
-      )}
-    </AnimatePresence>
+        </div>
   )
 }
 
@@ -162,7 +155,7 @@ function ChatBubble({ message }: { message: ChatMessage }) {
         className={cn(
           'max-w-[80%] break-words rounded-2xl px-3 py-1.5 text-sm',
           isMe
-            ? 'rounded-br-sm bg-primary text-primary-foreground'
+            ? 'rounded-br-md bg-[#0084ff] text-white'
             : 'rounded-bl-sm bg-white/10 text-white',
         )}
       >

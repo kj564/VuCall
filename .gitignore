@@ -11,7 +11,7 @@ node_modules
 # testing
 /coverage
 
-# next.js build output (regenerated on CI)
+# Next.js static-export build output (regenerated on CI)
 /.next/
 /out/
 /build
@@ -30,28 +30,25 @@ dev.log
 server.log
 signaling.log
 
-# env files (set NEXT_PUBLIC_BASE_PATH in the GitHub Actions workflow, not here)
+# Local environment files. Public examples are safe to track.
 .env*
+!.env.example
 
-# vercel
-.vercel
-
-# typescript
+# TypeScript
 *.tsbuildinfo
 next-env.d.ts
-local-*
-.claude
-.z-ai-config
-prompt
 
-# local database (the VC app doesn't use Prisma — don't ship the db file)
+# Local databases and runtime state must never be committed.
 db/*.db
 db/*.db-journal
+*.sqlite
+*.sqlite3
 
-# skills
-/skills/
+# Rust build output (signaling architecture is pending; keep artifacts local)
+target/
+mini-services/**/target/
 
-# sandbox artifacts (not part of the app — don't ship to GitHub)
+# Sandbox / agent artifacts that are not part of the deployed app
 /agent-ctx/
 /tool-results/
 /screenshots/
@@ -60,7 +57,4 @@ db/*.db-journal
 /worklog.md
 /examples/
 /tests/
-
-
-# mini-service node_modules (unused socket.io service — keep source, ignore deps)
 mini-services/**/node_modules

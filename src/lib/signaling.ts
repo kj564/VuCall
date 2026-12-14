@@ -1,6 +1,6 @@
 'use client'
 
-import mqtt from 'mqtt'
+import type { MqttClient } from 'mqtt'
 
 // Public MQTT broker over secure WebSocket (serverless signaling — no server to
 // run, works on static hosting like GitHub Pages). For production you should
@@ -74,10 +74,11 @@ export class Signaling {
   private handlers: SignalingHandlers
   private myId: string
   private room: string | null = null
-  private client: mqtt.MqttClient | null = null
+  private client: MqttClient | null = null
   private pingTimer: ReturnType<typeof setInterval> | null = null
   private knownPeers = new Set<string>()
   private connectTimeout: ReturnType<typeof setTimeout> | null = null
+  private joinGeneration = 0
 
   constructor(handlers: SignalingHandlers) {
     this.handlers = handlers
@@ -97,6 +98,7 @@ export class Signaling {
   }
 
   async joinRoom(room: string, _rejoin = false): Promise<JoinResult> {
+    const generation = ++this.joinGeneration
     this.room = room
     const topic = `${TOPIC_PREFIX}${room}`
     const leavePayload = JSON.stringify({
@@ -104,6 +106,14 @@ export class Signaling {
       from: this.myId,
     } as WireMessage)
 
+    // Load the comparatively heavy MQTT client only after the user joins a
+    // call. The lobby/static shell therefore stays light on GitHub Pages.
+    // This preserves the current static-hosting fallback while the final
+    // signaling topology (edge/Rust/self-hosted) is decided separately.
+    const mqtt = (await import('mqtt')).default
+    if (generation !== this.joinGeneration || this.room !== room) {
+      return { ok: false, youAreCaller: false, roomId: room }
+    }
     const client = mqtt.connect(BROKER_URL, {
       clientId: `vucall-${this.myId}-${genId()}`,
       clean: true,
@@ -201,6 +211,7 @@ export class Signaling {
   }
 
   disconnect() {
+    this.joinGeneration += 1
     if (this.connectTimeout) {
       clearTimeout(this.connectTimeout)
       this.connectTimeout = null

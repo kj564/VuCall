@@ -12,7 +12,6 @@ import {
   Volume2,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
-import { Switch } from '@/components/ui/switch'
 import { VideoTile } from './video-tile'
 
 export type PreJoinProps = {
@@ -91,14 +90,14 @@ export function PreJoin({
                 {micOn ? <Mic className="size-4 text-white/65" aria-hidden="true" /> : <MicOff className="size-4 text-white/45" aria-hidden="true" />}
                 <span className="text-sm">Mikrofon</span>
               </span>
-              <Switch checked={micOn} onCheckedChange={onToggleMic} aria-label={micOn ? 'Matikan mikrofon' : 'Nyalakan mikrofon'} />
+              <NativeSwitch checked={micOn} onToggle={onToggleMic} label={micOn ? 'Matikan mikrofon' : 'Nyalakan mikrofon'} />
             </div>
             <div className="flex items-center justify-between rounded-lg border border-white/10 bg-white/[0.025] px-3.5 py-3">
               <span className="flex items-center gap-2.5">
                 {camOn ? <Video className="size-4 text-white/65" aria-hidden="true" /> : <VideoOff className="size-4 text-white/45" aria-hidden="true" />}
                 <span className="text-sm">Kamera</span>
               </span>
-              <Switch checked={camOn} onCheckedChange={onToggleCam} aria-label={camOn ? 'Matikan kamera' : 'Nyalakan kamera'} />
+              <NativeSwitch checked={camOn} onToggle={onToggleCam} label={camOn ? 'Matikan kamera' : 'Nyalakan kamera'} />
             </div>
           </div>
 
@@ -136,5 +135,37 @@ export function PreJoin({
         </aside>
       </section>
     </main>
+  )
+}
+
+
+function NativeSwitch({
+  checked,
+  onToggle,
+  label,
+}: {
+  checked: boolean
+  onToggle: () => void
+  label: string
+}) {
+  return (
+    <button
+      type="button"
+      role="switch"
+      aria-checked={checked}
+      aria-label={label}
+      onClick={onToggle}
+      className={cn(
+        'relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0084ff] focus-visible:ring-offset-2 focus-visible:ring-offset-[#101114]',
+        checked ? 'bg-[#0084ff]' : 'bg-white/20',
+      )}
+    >
+      <span
+        className={cn(
+          'block size-6 rounded-full bg-white shadow transition-transform',
+          checked ? 'translate-x-[1.375rem]' : 'translate-x-0.5',
+        )}
+      />
+    </button>
   )
 }

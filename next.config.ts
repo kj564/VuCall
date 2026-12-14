@@ -7,15 +7,12 @@ const basePath = process.env.NEXT_PUBLIC_BASE_PATH || "";
 
 const nextConfig: NextConfig = {
   // Static HTML export — deployable to GitHub Pages (no server runtime needed;
-  // signaling goes through a public MQTT broker over WebSocket).
+  // media is peer-to-peer; signaling must remain static/edge compatible).
   output: "export",
   basePath: basePath || undefined,
   assetPrefix: basePath || undefined,
   images: {
     unoptimized: true,
-  },
-  typescript: {
-    ignoreBuildErrors: true,
   },
   reactStrictMode: false,
 };

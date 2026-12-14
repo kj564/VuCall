@@ -272,7 +272,8 @@ export class CallManager {
         this.makingOffer = true
         const offer = await pc.createOffer()
         // Re-check: a remote offer may have arrived during createOffer.
-        if (pc.signalingState === 'have-remote-offer') return
+        // Read through a widened local so TS does not narrow away this state.
+        if ((pc.signalingState as RTCSignalingState) === 'have-remote-offer') return
         await pc.setLocalDescription(offer)
         if (this.peerPresent) {
           this.signaling.sendSignal('offer', pc.localDescription)

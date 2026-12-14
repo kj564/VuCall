@@ -13,7 +13,6 @@ import {
 import { Signaling, type IncomingSignal } from '@/lib/signaling'
 import { CallManager, acquireLocalMedia, type AcquiredMedia, type CallStatus } from '@/lib/webrtc'
 import { useVCStore } from '@/lib/vc-store'
-import { Button } from '@/components/ui/button'
 import { useToast } from '@/hooks/use-toast'
 import { cn } from '@/lib/utils'
 import { VideoTile } from './video-tile'
@@ -525,10 +524,14 @@ export function CallRoom() {
             ? 'Teman Anda telah meninggalkan panggilan.'
             : error || 'Terjadi masalah saat menghubungkan. Silakan coba lagi.'}
         </p>
-        <Button onClick={() => router.push('/')} className="mt-2 gap-2 rounded-lg">
-          <ArrowLeft className="size-4" />
+        <button
+          type="button"
+          onClick={() => router.push('/')}
+          className="mt-2 inline-flex items-center gap-2 rounded-full bg-[#0084ff] px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-[#0073e6] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0084ff]"
+        >
+          <ArrowLeft className="size-4" aria-hidden="true" />
           Kembali ke lobby
-        </Button>
+        </button>
       </div>
     )
   }

@@ -37,6 +37,13 @@
     ".next/dev/types/**/*.ts"
   ],
   "exclude": [
-    "node_modules"
+    "node_modules",
+    ".next",
+    "out",
+    "mini-services",
+    "agent-ctx",
+    "tool-results",
+    "screenshots",
+    "tests"
   ]
 }

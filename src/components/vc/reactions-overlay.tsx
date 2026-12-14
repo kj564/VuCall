@@ -1,7 +1,6 @@
 'use client'
 
 import * as React from 'react'
-import { AnimatePresence, motion } from 'framer-motion'
 import type { ReactionEvent } from '@/lib/signaling'
 
 export type ReactionsOverlayProps = {
@@ -58,7 +57,7 @@ function makeParams(): ReactionParams {
  *
  * Per-id animation params (x, yEnd, rotate) are computed ONCE the first
  * time an id is seen and then stay stable for that reaction's lifetime
- * (otherwise framer-motion would re-trigger the animation every render).
+ * (otherwise the CSS animation would restart on every render).
  * We use React's "adjust state when a prop changes" pattern (set state
  * during render, conditionally) rather than a ref — refs accessed during
  * render are flagged by `react-hooks/refs`.
@@ -109,33 +108,30 @@ export function ReactionsOverlay({
       aria-hidden="true"
       className="pointer-events-none absolute inset-0 z-10 overflow-hidden"
     >
-      <AnimatePresence>
-        {reactions.map((r) => {
+      {reactions.map((r) => {
           const p = paramsMap.get(r.id)
           // On the very first render of a brand-new reaction the params
           // aren't seeded yet (state sync above is deferred to next
           // render) — render nothing for one frame, then animate.
           if (!p) return null
           return (
-            <motion.span
+            <span
               key={r.id}
-              initial={{ y: 0, opacity: 0, scale: 0.5 }}
-              animate={{
-                y: p.yEnd,
-                opacity: [0, 1, 1, 0],
-                scale: [0.5, 1.2, 1, 0.8],
-                rotate: p.rotate,
-              }}
-              transition={{ duration: FLOAT_DURATION, ease: 'easeOut' }}
-              onAnimationComplete={() => onDone(r.id)}
-              style={{ left: `${p.x}%` }}
-              className="absolute bottom-20 select-none text-4xl"
+              onAnimationEnd={() => onDone(r.id)}
+              style={
+                {
+                  left: `${p.x}%`,
+                  '--reaction-y': `${p.yEnd}px`,
+                  '--reaction-rotate': `${p.rotate}deg`,
+                  animationDuration: `${FLOAT_DURATION}s`,
+                } as React.CSSProperties
+              }
+              className="animate-vucall-reaction absolute bottom-20 select-none text-4xl"
             >
               {r.emoji}
-            </motion.span>
+            </span>
           )
-        })}
-      </AnimatePresence>
+      })}
     </div>
   )
 }
