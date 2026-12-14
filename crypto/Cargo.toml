@@ -1,0 +1,41 @@
+[package]
+name = "vucall-crypto"
+version = "0.1.0"
+edition = "2021"
+description = "VuCall end-to-end encryption core: X25519 identity, X3DH-lite message encryption, Argon2id passphrase backup. Raw C ABI for WASM, no wasm-bindgen."
+license = "MIT"
+
+[lib]
+name = "vucall_crypto"
+# cdylib -> .wasm for the browser; rlib -> native tests / examples.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# default-features are trimmed deliberately: several of these crates pull
+# rand_core's getrandom (0.2) backend in by default, which does not build
+# for wasm32-unknown-unknown without the wasm-bindgen "js" glue. We supply
+# all randomness ourselves (see getrandom 0.3 below), so none of them need
+# an RNG of their own.
+x25519-dalek = { version = "2", default-features = false, features = ["alloc", "precomputed-tables", "zeroize", "static_secrets"] }
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+hkdf = { version = "0.12", default-features = false }
+sha2 = { version = "0.10", default-features = false }
+argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
+# RNG. Native: OS backend. wasm32: "custom" backend (see .cargo/config.toml)
+# whose implementation in src/lib.rs calls the host import env.vc_host_random,
+# which the TypeScript wrapper backs with crypto.getRandomValues.
+# The getrandom "wasm_js" backend is deliberately NOT used: it drags in
+# __wbindgen_placeholder__ / externref imports that require the wasm-bindgen
+# CLI glue, which contradicts the raw-ABI / no-wasm-bindgen design.
+getrandom = "0.3"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# Argon2id in a fully unoptimized test build is needlessly slow.
+[profile.test]
+opt-level = 2

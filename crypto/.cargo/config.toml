@@ -1,0 +1,6 @@
+# Select getrandom's "custom" backend for wasm32. The custom implementation
+# (__getrandom_v03_custom in src/lib.rs) forwards to the host import
+# env.vc_host_random, supplied by src/lib/crypto.ts via WebCrypto.
+# Native builds are unaffected and use the OS RNG backend.
+[target.wasm32-unknown-unknown]
+rustflags = ["--cfg", "getrandom_backend=\"custom\""]
