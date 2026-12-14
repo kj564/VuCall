@@ -44,6 +44,8 @@
     "agent-ctx",
     "tool-results",
     "screenshots",
-    "tests"
+    "tests",
+    "backend",
+    "crypto"
   ]
 }

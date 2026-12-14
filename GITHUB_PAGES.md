@@ -33,14 +33,14 @@ The generated site is written to `./out`.
 - A TURN fallback may still be required on restrictive networks. If TURN
   credentials are provided by a Cloudflare Worker, keep permanent credentials
   server-side and expose only short-lived ICE configuration to the browser.
-- The current static build retains the existing MQTT-over-WebSocket signaling
-  fallback, lazy-loaded only when a call is joined. This is **not** the final
-  signaling architecture.
-- Final signaling hosting, call topology, and the exact end-to-end encryption
-  scope for messages/media are pending an architecture decision. In
-  particular, a standalone Rust signaling binary cannot be deployed to GitHub
-  Pages; an edge-compatible signaling design is required if signaling moves
-  to Cloudflare.
+- Signaling, accounts, contacts, and ciphertext chat storage live in the
+  Cloudflare Worker backend (`backend/`); media stays peer-to-peer. Chat is
+  end-to-end encrypted with the Rust/WASM core (`crypto/`). Full design,
+  cost principles, and deploy steps: `docs/ARCHITECTURE.md`.
+- Set `NEXT_PUBLIC_API_URL` to the deployed Worker URL (and
+  `NEXT_PUBLIC_GOOGLE_CLIENT_ID` for encrypted Drive backup, see
+  `docs/BACKUP.md`) in the GitHub Actions environment. Without the API URL
+  the app runs in legacy room-code mode without accounts.
 - Camera and microphone require a secure context. GitHub Pages provides HTTPS.
 
 ## Public build-time variables

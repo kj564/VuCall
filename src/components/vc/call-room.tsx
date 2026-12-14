@@ -6,10 +6,15 @@ import {
   ArrowLeft,
   Eye,
   EyeOff,
+  MessageCircle,
   Minimize2,
   PhoneOff,
   Share2,
 } from 'lucide-react'
+import { api } from '@/lib/api'
+import { ensureCrypto, useAuthStore } from '@/lib/auth'
+import { decryptMessage, encryptMessage, fromB64, toB64 } from '@/lib/crypto'
+import { ChatPanel } from './chat-panel'
 import { Signaling, type IncomingSignal } from '@/lib/signaling'
 import { CallManager, acquireLocalMedia, type AcquiredMedia, type CallStatus } from '@/lib/webrtc'
 import { useVCStore } from '@/lib/vc-store'
@@ -110,7 +115,14 @@ export function CallRoom() {
     setFullscreen,
     setMirror,
     setFacing,
+    chatOpen,
+    chatMessages,
+    unreadCount,
+    setChatOpen,
+    pushChat,
   } = useVCStore()
+  const peerPubKeyRef = useRef<Uint8Array | null>(null)
+  const peerIdRef = useRef<string | null>(null)
 
   // Derived status flags (declared up-front so the effects below can reference
   // them without hitting the temporal dead zone).
@@ -242,7 +254,44 @@ export function CallRoom() {
       onPeerJoined: (info: { from: string; polite: boolean }) => {
         if (disposed) return
         setRoom(roomId, info.polite ? 'callee' : 'caller')
+        peerIdRef.current = info.from
+        // Resolve the peer's identity public key for in-call E2EE chat.
+        const { token } = useAuthStore.getState()
+        if (token) {
+          void api
+            .getUser(token, info.from)
+            .then(({ user: peer }) => {
+              if (peer.identityPublicKey) {
+                peerPubKeyRef.current = fromB64(peer.identityPublicKey)
+              }
+            })
+            .catch(() => {})
+        }
         createManager(info.polite)
+      },
+      onChat: (envelopeB64: string) => {
+        // Ciphertext only on the wire; decrypt locally with our identity key.
+        void (async () => {
+          const { privateKey, publicKey } = useAuthStore.getState()
+          if (!privateKey || !publicKey || !peerPubKeyRef.current) return
+          try {
+            await ensureCrypto()
+            const text = await decryptMessage(
+              privateKey,
+              publicKey,
+              peerPubKeyRef.current,
+              fromB64(envelopeB64),
+            )
+            pushChat({ id: crypto.randomUUID(), from: 'peer', text, ts: Date.now() })
+          } catch {
+            pushChat({
+              id: crypto.randomUUID(),
+              from: 'system',
+              text: 'Pesan terenkripsi tidak dapat dibuka (kunci tidak cocok).',
+              ts: Date.now(),
+            })
+          }
+        })()
       },
       onPeerLeft: () => {
         managerRef.current?.onPeerLeft()
@@ -478,6 +527,29 @@ export function CallRoom() {
     }
   }
 
+  /** In-call chat is E2EE: encrypt with the Rust/WASM core, relay the
+   *  ciphertext envelope over signaling, and store the same ciphertext via
+   *  the API so it appears in conversation history. Never plaintext. */
+  async function handleSendChat(text: string) {
+    const { token, privateKey, publicKey } = useAuthStore.getState()
+    if (!privateKey || !publicKey || !peerPubKeyRef.current || !peerIdRef.current) {
+      toast({ title: 'Chat terenkripsi belum siap (kunci peer belum diketahui).' })
+      return
+    }
+    try {
+      await ensureCrypto()
+      const envelope = await encryptMessage(privateKey, publicKey, peerPubKeyRef.current, text)
+      const envelopeB64 = toB64(envelope)
+      signalingRef.current?.sendSignal('chat', { envelope: envelopeB64 })
+      pushChat({ id: crypto.randomUUID(), from: 'me', text, ts: Date.now() })
+      if (token) {
+        void api.sendMessage(token, peerIdRef.current, envelopeB64).catch(() => {})
+      }
+    } catch {
+      toast({ title: 'Gagal mengenkripsi pesan.' })
+    }
+  }
+
   async function copyLink() {
     try {
       await navigator.clipboard.writeText(window.location.href)
@@ -626,6 +698,13 @@ export function CallRoom() {
           attempt={reconnectAttempt || undefined}
           reason={showReconnecting ? statusDetail : undefined}
         />
+
+        <ChatPanel
+          open={chatOpen}
+          messages={chatMessages}
+          onClose={() => setChatOpen(false)}
+          onSend={(text) => void handleSendChat(text)}
+        />
       </div>
 
       <div className="absolute bottom-[max(1rem,env(safe-area-inset-bottom))] left-1/2 z-30 flex max-w-[calc(100vw-0.75rem)] -translate-x-1/2 items-center gap-2">
@@ -647,6 +726,14 @@ export function CallRoom() {
         />
         <button type="button" onClick={togglePiP} aria-label={pipActive ? 'Keluar dari Picture-in-Picture' : 'Picture-in-Picture'} aria-pressed={pipActive} title="Picture-in-Picture" className={cn('flex size-11 shrink-0 items-center justify-center rounded-full bg-black/55 text-white shadow-2xl shadow-black/40 ring-1 ring-white/10 backdrop-blur-2xl transition hover:bg-black/70 sm:size-12', pipActive && 'bg-white text-black hover:bg-white/90')}>
           <Minimize2 className="size-5" />
+        </button>
+        <button type="button" onClick={() => setChatOpen(!chatOpen)} aria-label="Chat terenkripsi" aria-pressed={chatOpen} title="Chat terenkripsi" className={cn('relative flex size-11 shrink-0 items-center justify-center rounded-full bg-black/55 text-white shadow-2xl shadow-black/40 ring-1 ring-white/10 backdrop-blur-2xl transition hover:bg-black/70 sm:size-12', chatOpen && 'bg-white text-black hover:bg-white/90')}>
+          <MessageCircle className="size-5" />
+          {unreadCount > 0 && !chatOpen ? (
+            <span className="absolute -right-0.5 -top-0.5 flex size-5 items-center justify-center rounded-full bg-[#f02849] text-[10px] font-bold text-white">
+              {unreadCount > 9 ? '9+' : unreadCount}
+            </span>
+          ) : null}
         </button>
       </div>
     </div>

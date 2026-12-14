@@ -1,0 +1,115 @@
+'use client'
+
+/**
+ * Client for the VuCall Cloudflare Worker backend (accounts, contacts,
+ * identity public keys, ciphertext message store, signaling).
+ *
+ * The frontend is a static GitHub Pages export, so the API base URL is a
+ * public build-time variable. When NEXT_PUBLIC_API_URL is unset the app
+ * runs in legacy room-code mode (no accounts) — see auth.ts.
+ */
+
+export const API_URL = (process.env.NEXT_PUBLIC_API_URL || '').replace(/\/$/, '')
+
+export const apiConfigured = API_URL.length > 0
+
+export type ApiUser = {
+  id: string
+  email: string
+  displayName: string
+  identityPublicKey: string | null
+}
+
+export type StoredMessage = {
+  id: string
+  senderId: string
+  recipientId: string
+  /** Base64 E2EE envelope produced by the Rust/WASM crypto core. */
+  envelope: string
+  createdAt: number
+  deliveredAt: number | null
+}
+
+export class ApiError extends Error {
+  readonly status: number
+  constructor(status: number, message: string) {
+    super(message)
+    this.name = 'ApiError'
+    this.status = status
+  }
+}
+
+async function request<T>(
+  path: string,
+  options: { method?: string; token?: string; body?: unknown } = {},
+): Promise<T> {
+  if (!apiConfigured) throw new ApiError(0, 'Backend belum dikonfigurasi (NEXT_PUBLIC_API_URL kosong).')
+  let res: Response
+  try {
+    res = await fetch(`${API_URL}${path}`, {
+      method: options.method || 'GET',
+      headers: {
+        ...(options.body !== undefined ? { 'content-type': 'application/json' } : {}),
+        ...(options.token ? { authorization: `Bearer ${options.token}` } : {}),
+      },
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    })
+  } catch {
+    throw new ApiError(0, 'Tidak dapat menjangkau server VuCall. Periksa koneksi internet.')
+  }
+  const data = (await res.json().catch(() => ({}))) as { error?: string } & T
+  if (!res.ok) throw new ApiError(res.status, data.error || `Server error ${res.status}`)
+  return data
+}
+
+export const api = {
+  register: (email: string, password: string, displayName: string) =>
+    request<{ token: string; user: ApiUser }>('/api/auth/register', {
+      method: 'POST',
+      body: { email, password, displayName },
+    }),
+  login: (email: string, password: string) =>
+    request<{ token: string; user: ApiUser }>('/api/auth/login', {
+      method: 'POST',
+      body: { email, password },
+    }),
+  logout: (token: string) => request('/api/auth/logout', { method: 'POST', token }),
+  me: (token: string) => request<{ user: ApiUser }>('/api/me', { token }),
+  putIdentityKey: (token: string, publicKey: string) =>
+    request('/api/me/identity-key', { method: 'PUT', token, body: { publicKey } }),
+  searchUsers: (token: string, q: string) =>
+    request<{ users: ApiUser[] }>(`/api/users/search?q=${encodeURIComponent(q)}`, { token }),
+  getUser: (token: string, id: string) =>
+    request<{ user: ApiUser }>(`/api/users/${encodeURIComponent(id)}`, { token }),
+  listContacts: (token: string) => request<{ contacts: ApiUser[] }>('/api/contacts', { token }),
+  addContact: (token: string, contactId: string) =>
+    request('/api/contacts', { method: 'POST', token, body: { contactId } }),
+  removeContact: (token: string, contactId: string) =>
+    request(`/api/contacts/${encodeURIComponent(contactId)}`, { method: 'DELETE', token }),
+  sendMessage: (token: string, recipientId: string, envelope: string) =>
+    request<{ message: StoredMessage }>('/api/messages', {
+      method: 'POST',
+      token,
+      body: { recipientId, envelope },
+    }),
+  listMessages: (token: string, withId: string, since = 0) =>
+    request<{ messages: StoredMessage[] }>(
+      `/api/messages?with=${encodeURIComponent(withId)}&since=${since}`,
+      { token },
+    ),
+  ackMessages: (token: string, ids: string[]) =>
+    request('/api/messages/ack', { method: 'POST', token, body: { ids } }),
+}
+
+/** WebSocket URL for the signaling Durable Object. */
+export function signalingWsUrl(room: string, token: string): string {
+  const base = API_URL.replace(/^http/, 'ws')
+  return `${base}/ws?room=${encodeURIComponent(room)}&token=${encodeURIComponent(token)}`
+}
+
+/** Deterministic 1:1 room for a pair of accounts. The Worker enforces that
+ *  only the two named users may join a `pair:` room. */
+export function pairRoomId(a: string, b: string): string {
+  const [x, y] = [a, b].sort()
+  return `pair:${x}:${y}`
+}

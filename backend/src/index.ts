@@ -22,7 +22,11 @@ export { SignalingRoom };
 
 const MAX_BODY_BYTES = 128 * 1024; // envelope maks 64 KiB + overhead JSON
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-const ROOM_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const ROOM_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,191}$/;
+// Pair rooms are `pair:<userIdA>:<userIdB>` (sorted). Only the two named
+// users may join — enforced in handleWebSocket before reaching the DO, so
+// knowing/guessing a pair room id is not enough to enter a 1:1 call.
+const PAIR_ROOM_RE = /^pair:([^:]+):([^:]+)$/;
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -475,6 +479,10 @@ async function handleWebSocket(env: Env, request: Request, url: URL): Promise<Re
   const token = url.searchParams.get("token") ?? "";
   const me = await authenticateToken(env, token);
   if (!me) return fail(env, request, 401, "unauthorized");
+  const pair = PAIR_ROOM_RE.exec(room);
+  if (pair && me.id !== pair[1] && me.id !== pair[2]) {
+    return fail(env, request, 403, "not_a_pair_member");
+  }
 
   const stub = env.SIGNALING.get(env.SIGNALING.idFromName(room));
   const forwarded = new Request(request.url, request);
@@ -533,6 +541,18 @@ export default {
         }
         if (pathname === "/api/users/search" && method === "GET") {
           return await handleSearchUsers(env, request, me, url);
+        }
+        const userMatch = /^\/api\/users\/([^/]+)$/.exec(pathname);
+        if (userMatch?.[1] && method === "GET") {
+          const id = validUserId(decodeURIComponent(userMatch[1]));
+          if (!id) return fail(env, request, 400, "invalid_user_id");
+          const row = await env.DB.prepare(
+            "SELECT id, email, display_name, identity_pubkey, created_at FROM users WHERE id = ?",
+          )
+            .bind(id)
+            .first<UserRow>();
+          if (!row) return fail(env, request, 404, "user_not_found");
+          return json(env, request, 200, { user: toPublicUser(row) });
         }
         if (pathname === "/api/contacts" && method === "POST") {
           return await handleAddContact(env, request, me);

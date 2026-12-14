@@ -1,13 +1,20 @@
 'use client'
 
-import type { MqttClient } from 'mqtt'
+import { apiConfigured, signalingWsUrl } from './api'
+import { useAuthStore } from './auth'
 
-// Public MQTT broker over secure WebSocket (serverless signaling — no server to
-// run, works on static hosting like GitHub Pages). For production you should
-// run your own broker (e.g. EMQX/Mosquitto) and set NEXT_PUBLIC_MQTT_URL.
-const BROKER_URL =
-  process.env.NEXT_PUBLIC_MQTT_URL || 'wss://broker.emqx.io:8084/mqtt'
-const TOPIC_PREFIX = 'vucall/'
+/**
+ * Signaling over the VuCall Cloudflare Worker (Durable Object room,
+ * max 2 peers). Replaces the old public-MQTT fallback: the socket is
+ * authenticated with the account session token, `pair:` rooms only admit
+ * the two named users, and chat payloads relayed here are E2EE ciphertext
+ * envelopes (the Worker never sees plaintext).
+ *
+ * The class API is unchanged from the MQTT era so CallManager/call-room
+ * keep working: joinRoom/sendSignal/leaveRoom/disconnect + handlers.
+ * Polite/impolite (perfect-negotiation glare) is derived deterministically
+ * from the two user ids: polite = (myId > peerId).
+ */
 
 export type SignalType =
   | 'offer'
@@ -22,7 +29,7 @@ export type PeerLeftInfo = { from: string }
 export type IncomingSignal = { type: string; data: unknown; from: string }
 export type JoinResult = { ok: boolean; youAreCaller: boolean; roomId: string }
 
-/** A chat message received from a peer (text payload + timestamp). */
+/** A chat message in the local log (already decrypted for display). */
 export type ChatMessage = {
   id: string
   from: 'me' | 'peer' | 'system'
@@ -45,48 +52,37 @@ export type SignalingHandlers = {
   onPeerJoined?: (info: PeerJoinedInfo) => void
   onPeerLeft?: (info: PeerLeftInfo) => void
   onSignal?: (msg: IncomingSignal) => void
+  /** E2EE chat ciphertext envelope (base64) from the peer. */
+  onChat?: (envelopeB64: string, from: string) => void
   onRoomFull?: () => void
 }
 
 type WireMessage = {
-  kind: 'join' | 'ping' | 'leave' | 'signal'
-  from: string
-  type?: string // for signal
-  data?: unknown // for signal
+  kind: string
+  from?: string
+  type?: string
+  data?: unknown
+  envelope?: string
+  youAreCaller?: boolean
+  peers?: string[]
+  message?: string
 }
 
-function genId() {
-  return Math.random().toString(36).slice(2, 10)
-}
-
-/**
- * Signaling over a public MQTT broker (WebSocket). The "room" maps to an MQTT
- * topic; peers subscribe + publish signaling (offer/answer/ICE) + presence
- * (join/ping/leave) to it. No server process is required — the browser talks
- * directly to the broker, so this works on static hosting (GitHub Pages).
- *
- * Presence: on connect a peer announces "join" + pings every 5s (so a
- * late-joining peer discovers it). A Last Will ("leave") fires on unexpected
- * disconnect. The polite/impolite role (for perfect-negotiation glare) is
- * derived deterministically from the two peer ids: polite = (myId > peerId).
- */
 export class Signaling {
   private handlers: SignalingHandlers
-  private myId: string
+  private ws: WebSocket | null = null
   private room: string | null = null
-  private client: MqttClient | null = null
+  private myId = ''
   private pingTimer: ReturnType<typeof setInterval> | null = null
-  private knownPeers = new Set<string>()
-  private connectTimeout: ReturnType<typeof setTimeout> | null = null
-  private joinGeneration = 0
+  private closedByUs = false
+  private reconnects = 0
 
   constructor(handlers: SignalingHandlers) {
     this.handlers = handlers
-    this.myId = genId()
   }
 
   get connected() {
-    return Boolean(this.client?.connected)
+    return this.ws?.readyState === WebSocket.OPEN
   }
 
   get myPeerId() {
@@ -94,136 +90,160 @@ export class Signaling {
   }
 
   connect() {
-    // MQTT connects in joinRoom (needs the room/topic). No-op here.
+    // Connection happens in joinRoom (needs room + session token).
   }
 
   async joinRoom(room: string, _rejoin = false): Promise<JoinResult> {
-    const generation = ++this.joinGeneration
     this.room = room
-    const topic = `${TOPIC_PREFIX}${room}`
-    const leavePayload = JSON.stringify({
-      kind: 'leave',
-      from: this.myId,
-    } as WireMessage)
-
-    // Load the comparatively heavy MQTT client only after the user joins a
-    // call. The lobby/static shell therefore stays light on GitHub Pages.
-    // This preserves the current static-hosting fallback while the final
-    // signaling topology (edge/Rust/self-hosted) is decided separately.
-    const mqtt = (await import('mqtt')).default
-    if (generation !== this.joinGeneration || this.room !== room) {
+    this.closedByUs = false
+    const { token, user } = useAuthStore.getState()
+    if (!apiConfigured || !token || !user) {
+      this.handlers.onError?.(
+        'Masuk dengan akun VuCall dulu untuk memulai panggilan terenkripsi.',
+      )
       return { ok: false, youAreCaller: false, roomId: room }
     }
-    const client = mqtt.connect(BROKER_URL, {
-      clientId: `vucall-${this.myId}-${genId()}`,
-      clean: true,
-      reconnectPeriod: 2000,
-      connectTimeout: 10000,
-      will: { topic, payload: leavePayload, qos: 0, retain: false },
-    })
-    this.client = client
-    if (this.connectTimeout) clearTimeout(this.connectTimeout)
-    this.connectTimeout = setTimeout(() => {
-      if (!client.connected) {
-        this.handlers.onError?.('Server sinyal belum merespons. Coba muat ulang atau gunakan jaringan lain.')
-      }
-    }, 12000)
+    this.myId = user.id
+    return this.openSocket(room, token)
+  }
 
-    client.on('connect', () => {
-      if (this.connectTimeout) {
-        clearTimeout(this.connectTimeout)
-        this.connectTimeout = null
+  private openSocket(room: string, token: string): Promise<JoinResult> {
+    return new Promise((resolve) => {
+      let settled = false
+      const settle = (r: JoinResult) => {
+        if (!settled) {
+          settled = true
+          resolve(r)
+        }
       }
-      client.subscribe(topic, (err) => {
-        if (err) {
-          console.error('[signaling] subscribe error:', err)
+      const ws = new WebSocket(signalingWsUrl(room, token))
+      this.ws = ws
+
+      const timeout = setTimeout(() => {
+        this.handlers.onError?.('Server sinyal belum merespons. Coba muat ulang atau gunakan jaringan lain.')
+        settle({ ok: false, youAreCaller: false, roomId: room })
+      }, 12000)
+
+      ws.onopen = () => {
+        this.reconnects = 0
+        if (this.pingTimer) clearInterval(this.pingTimer)
+        // Keepalive well inside typical NAT/WS idle windows; the DO uses
+        // hibernation so idle sockets cost ~nothing on Cloudflare.
+        this.pingTimer = setInterval(() => this.send({ kind: 'ping' }), 25000)
+        this.handlers.onConnect?.()
+      }
+
+      ws.onmessage = (event) => {
+        let msg: WireMessage
+        try {
+          msg = JSON.parse(String(event.data)) as WireMessage
+        } catch {
           return
         }
-        // Announce presence.
-        this.publish({ kind: 'join', from: this.myId })
-        // Periodic ping so late-joiners discover us.
-        if (this.pingTimer) clearInterval(this.pingTimer)
-        this.pingTimer = setInterval(() => {
-          this.publish({ kind: 'ping', from: this.myId })
-        }, 5000)
-        this.handlers.onConnect?.()
-      })
-    })
-
-    client.on('message', (_topic, payload) => {
-      let msg: WireMessage
-      try {
-        msg = JSON.parse(payload.toString()) as WireMessage
-      } catch {
-        return
+        switch (msg.kind) {
+          case 'joined': {
+            clearTimeout(timeout)
+            settle({ ok: true, youAreCaller: Boolean(msg.youAreCaller), roomId: room })
+            for (const peer of msg.peers ?? []) {
+              if (peer !== this.myId) {
+                this.handlers.onPeerJoined?.({ from: peer, polite: this.myId > peer })
+              }
+            }
+            break
+          }
+          case 'peer-joined':
+            if (msg.from && msg.from !== this.myId) {
+              this.handlers.onPeerJoined?.({ from: msg.from, polite: this.myId > msg.from })
+            }
+            break
+          case 'peer-left':
+            if (msg.from) this.handlers.onPeerLeft?.({ from: msg.from })
+            break
+          case 'signal':
+            if (msg.from && msg.type) {
+              this.handlers.onSignal?.({ type: msg.type, data: msg.data, from: msg.from })
+            }
+            break
+          case 'chat':
+            if (msg.from && typeof msg.envelope === 'string') {
+              this.handlers.onChat?.(msg.envelope, msg.from)
+            }
+            break
+          case 'room-full':
+            clearTimeout(timeout)
+            this.handlers.onRoomFull?.()
+            this.handlers.onError?.('Ruang sudah penuh (maksimal 2 orang).')
+            settle({ ok: false, youAreCaller: false, roomId: room })
+            break
+          case 'error':
+            if (msg.message) console.warn('[signaling]', msg.message)
+            break
+          default:
+            break // pong etc.
+        }
       }
-      if (!msg || msg.from === this.myId) return // ignore own echo
-      this.handleMessage(msg)
-    })
 
-    client.on('close', () => this.handlers.onDisconnect?.())
-    client.on('error', (e) => {
-      console.error('[signaling] mqtt error:', e)
-      if (!client.connected) {
-        this.handlers.onError?.('Tidak dapat terhubung ke server sinyal. Periksa internet atau coba lagi.')
+      ws.onerror = () => {
+        clearTimeout(timeout)
+        if (!settled) {
+          this.handlers.onError?.('Tidak dapat terhubung ke server sinyal. Periksa internet atau coba lagi.')
+          settle({ ok: false, youAreCaller: false, roomId: room })
+        }
+      }
+
+      ws.onclose = () => {
+        clearTimeout(timeout)
+        if (this.pingTimer) {
+          clearInterval(this.pingTimer)
+          this.pingTimer = null
+        }
+        this.handlers.onDisconnect?.()
+        settle({ ok: false, youAreCaller: false, roomId: room })
+        // Reconnect with backoff while the call screen is still open; the
+        // DO replaces our previous socket and preserves the caller role.
+        if (!this.closedByUs && this.room === room && this.reconnects < 5) {
+          this.reconnects += 1
+          const delay = Math.min(1000 * 2 ** this.reconnects, 15000)
+          setTimeout(() => {
+            if (!this.closedByUs && this.room === room) void this.joinRoom(room, true)
+          }, delay)
+        }
       }
     })
-
-    return { ok: true, youAreCaller: false, roomId: room }
   }
 
-  private handleMessage(msg: WireMessage) {
-    if (msg.kind === 'join' || msg.kind === 'ping') {
-      if (this.knownPeers.has(msg.from)) {
-        // Already know this peer — just a ping refresh (no re-trigger).
-        return
-      }
-      this.knownPeers.add(msg.from)
-      const polite = this.myId > msg.from
-      this.handlers.onPeerJoined?.({ from: msg.from, polite })
-    } else if (msg.kind === 'leave') {
-      if (this.knownPeers.has(msg.from)) {
-        this.knownPeers.delete(msg.from)
-        this.handlers.onPeerLeft?.({ from: msg.from })
-      }
-    } else if (msg.kind === 'signal') {
-      this.handlers.onSignal?.({ type: msg.type!, data: msg.data, from: msg.from })
-    }
-  }
-
-  private publish(msg: WireMessage) {
-    if (!this.client || !this.room) return
-    this.client.publish(`${TOPIC_PREFIX}${this.room}`, JSON.stringify(msg))
+  private send(msg: Record<string, unknown>) {
+    if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(msg))
   }
 
   sendSignal(type: SignalType, data: unknown) {
-    this.publish({ kind: 'signal', from: this.myId, type, data })
+    if (type === 'chat') {
+      // Chat always travels as an E2EE ciphertext envelope, never plaintext.
+      const envelope = (data as { envelope?: string })?.envelope
+      if (typeof envelope === 'string') this.send({ kind: 'chat', envelope })
+      return
+    }
+    this.send({ kind: 'signal', type, data })
   }
 
-  /** Re-join the previously joined room (used after a reconnect). */
   async rejoin(): Promise<JoinResult | null> {
     if (!this.room) return null
     return this.joinRoom(this.room, true)
   }
 
   leaveRoom() {
-    this.publish({ kind: 'leave', from: this.myId })
+    this.closedByUs = true
+    this.send({ kind: 'leave' })
   }
 
   disconnect() {
-    this.joinGeneration += 1
-    if (this.connectTimeout) {
-      clearTimeout(this.connectTimeout)
-      this.connectTimeout = null
-    }
+    this.closedByUs = true
     if (this.pingTimer) {
       clearInterval(this.pingTimer)
       this.pingTimer = null
     }
-    if (this.client) {
-      this.client.end(true)
-      this.client = null
-    }
-    this.knownPeers.clear()
+    this.ws?.close()
+    this.ws = null
+    this.room = null
   }
 }

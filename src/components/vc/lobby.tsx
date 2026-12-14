@@ -19,6 +19,7 @@ import {
   Video,
 } from 'lucide-react'
 import { cn } from '@/lib/utils'
+import { AccountPanel } from './account-panel'
 
 type RoomEntry = {
   id: string
@@ -274,6 +275,7 @@ export function Lobby() {
           </header>
 
           <div className="scrollbar-thin flex-1 overflow-y-auto px-2 py-2">
+            {view !== 'settings' ? <AccountPanel /> : null}
             {view === 'settings' ? (
               <div className="space-y-1 px-2 py-2">
                 <div className="flex gap-3 rounded-2xl px-3 py-3 hover:bg-white/[0.06]">
