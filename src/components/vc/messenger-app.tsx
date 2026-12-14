@@ -515,7 +515,7 @@ export function MessengerApp() {
 
   return (
     <main className="h-[100dvh] overflow-hidden bg-black text-[#e4e6eb]">
-      <div className="mx-auto grid h-full w-full max-w-[1600px] md:grid-cols-[72px_380px_minmax(0,1fr)]">
+      <div className="mx-auto grid h-full w-full max-w-[1600px] grid-cols-[minmax(0,1fr)] md:grid-cols-[72px_380px_minmax(0,1fr)]">
         <nav
           aria-label="Navigasi utama"
           className="hidden flex-col items-center gap-2 border-r border-white/[0.08] bg-black px-2 py-4 md:flex"
@@ -1180,7 +1180,7 @@ function CallsPanel({
                 : PhoneOutgoing
           const duration =
             call.answeredAt && call.endedAt
-              ? ` · ${Math.max(1, Math.round((call.endedAt - call.answeredAt) / 60000))} mnt`
+              ? ` · ${Math.max(1, Math.round((call.endedAt - call.answeredAt) / 60000))}m`
               : ''
           return (
             <div key={call.id} className="group mx-1 flex items-center gap-1 rounded-2xl pr-1 hover:bg-white/[0.06]">

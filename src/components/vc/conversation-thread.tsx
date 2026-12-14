@@ -126,6 +126,7 @@ export function ConversationThread({
   const textareaRef = React.useRef<HTMLTextAreaElement>(null)
   const fileRef = React.useRef<HTMLInputElement>(null)
   const cameraRef = React.useRef<HTMLInputElement>(null)
+  const galleryRef = React.useRef<HTMLInputElement>(null)
   const recorderRef = React.useRef<MediaRecorder | null>(null)
   const recordChunksRef = React.useRef<Blob[]>([])
   const recordStreamRef = React.useRef<MediaStream | null>(null)
@@ -579,13 +580,23 @@ export function ConversationThread({
               event.target.value = ''
             }}
           />
+          <input
+            ref={galleryRef}
+            type="file"
+            accept="image/*"
+            className="hidden"
+            onChange={(event) => {
+              void chooseFile(event.target.files?.[0])
+              event.target.value = ''
+            }}
+          />
           <IconButton label="Lampirkan file" disabled={!canSend} onClick={() => fileRef.current?.click()}>
             <Plus className="size-6" aria-hidden="true" />
           </IconButton>
-          <IconButton label="Kirim foto" disabled={!canSend} onClick={() => cameraRef.current?.click()} className="hidden min-[420px]:flex">
+          <IconButton label="Kirim foto" disabled={!canSend} onClick={() => cameraRef.current?.click()} className="max-[359px]:hidden">
             <Camera className="size-[22px] fill-current" aria-hidden="true" />
           </IconButton>
-          <IconButton label="Pilih foto" disabled={!canSend} onClick={() => cameraRef.current?.click()} className="hidden sm:flex">
+          <IconButton label="Pilih foto" disabled={!canSend} onClick={() => galleryRef.current?.click()} className="max-[359px]:hidden">
             <ImagePlus className="size-[22px]" aria-hidden="true" />
           </IconButton>
           <IconButton
@@ -597,7 +608,7 @@ export function ConversationThread({
             {recording ? <Square className="size-5 fill-current" /> : <Mic className="size-[22px] fill-current" />}
           </IconButton>
 
-          <label className="flex min-h-10 flex-1 items-end rounded-[22px] bg-[#3a3b3c] pl-4 pr-1.5">
+          <label className="flex min-h-10 min-w-0 flex-1 items-end rounded-[22px] bg-[#3a3b3c] pl-4 pr-1.5">
             <span className="sr-only">Tulis pesan ke {contact.displayName}</span>
             <textarea
               ref={textareaRef}

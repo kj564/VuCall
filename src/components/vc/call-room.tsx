@@ -88,6 +88,18 @@ export function CallRoom() {
   const callDirection = searchParams.get('direction') === 'incoming' ? 'incoming' : 'outgoing'
   const callId = searchParams.get('callId') || ''
   const { toast } = useToast()
+  const authReady = useAuthStore((state) => state.ready)
+  const authUser = useAuthStore((state) => state.user)
+  const authPrivateKey = useAuthStore((state) => state.privateKey)
+  const unlock = useAuthStore((state) => state.unlock)
+  const initAuth = useAuthStore((state) => state.init)
+  const [unlockPassword, setUnlockPassword] = useState('')
+  const [unlockError, setUnlockError] = useState('')
+  const [unlocking, setUnlocking] = useState(false)
+
+  useEffect(() => {
+    void initAuth()
+  }, [initAuth])
 
   const {
     status,
@@ -597,7 +609,66 @@ export function CallRoom() {
     }
   }
 
-  // ---- Pre-join screen (Instagram-style device setup before "Join call") ----
+  // Deep-link / reload: session persists but the E2EE private key stays
+  // wrapped. Unlock inline instead of failing after tapping Join.
+  if (!joined && authReady && (!authUser || !authPrivateKey)) {
+    return (
+      <div className="flex h-[100dvh] w-full items-center justify-center bg-black p-5 text-white">
+        <form
+          className="w-full max-w-sm rounded-[28px] bg-[#242526] p-6 ring-1 ring-white/10"
+          onSubmit={(event) => {
+            event.preventDefault()
+            if (!authUser) {
+              router.push('/')
+              return
+            }
+            setUnlocking(true)
+            setUnlockError('')
+            void unlock(unlockPassword)
+              .then(() => setUnlockPassword(''))
+              .catch(() => setUnlockError('Kata sandi salah atau kunci tidak dapat dibuka.'))
+              .finally(() => setUnlocking(false))
+          }}
+        >
+          <h1 className="text-xl font-bold">
+            {authUser ? 'Buka kunci enkripsi' : 'Masuk untuk menelepon'}
+          </h1>
+          <p className="mt-2 text-sm leading-6 text-white/55">
+            {authUser
+              ? `Masukkan kata sandi ${authUser.email} untuk membuka kunci chat dan panggilan terenkripsi di perangkat ini.`
+              : 'Panggilan VuCall memakai akun agar chat dan media terenkripsi end-to-end.'}
+          </p>
+          {authUser ? (
+            <input
+              type="password"
+              value={unlockPassword}
+              onChange={(event) => setUnlockPassword(event.target.value)}
+              placeholder="Kata sandi"
+              autoComplete="current-password"
+              className="mt-4 h-12 w-full rounded-2xl bg-[#3a3b3c] px-4 text-white outline-none placeholder:text-white/40 focus:ring-2 focus:ring-[#0084ff]"
+            />
+          ) : null}
+          {unlockError ? <p className="mt-3 text-sm text-[#ff6b81]">{unlockError}</p> : null}
+          <button
+            type="submit"
+            disabled={unlocking || (Boolean(authUser) && !unlockPassword)}
+            className="mt-4 h-12 w-full rounded-full bg-[#0084ff] font-semibold text-white disabled:opacity-50"
+          >
+            {unlocking ? 'Membuka…' : authUser ? 'Buka kunci' : 'Masuk'}
+          </button>
+          <button
+            type="button"
+            onClick={() => router.push(peerParamId ? `/?chat=${encodeURIComponent(peerParamId)}` : '/')}
+            className="mt-2 h-11 w-full rounded-full font-medium text-[#2d88ff] hover:bg-white/5"
+          >
+            Kembali ke Chats
+          </button>
+        </form>
+      </div>
+    )
+  }
+
+  // ---- Pre-join screen (Messenger-style device setup before joining) ----
   if (!joined && !showFailed && !showEnded) {
     return (
       <PreJoin
