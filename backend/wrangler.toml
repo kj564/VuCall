@@ -5,6 +5,7 @@
 name = "vucall-backend"
 main = "src/index.ts"
 compatibility_date = "2025-06-01"
+workers_dev = true
 
 # Origin frontend yang diizinkan CORS. "*" hanya untuk dev lokal.
 # Produksi: isi origin GitHub Pages, mis. "https://kj564.github.io"

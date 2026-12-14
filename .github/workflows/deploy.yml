@@ -35,6 +35,7 @@ jobs:
           # so the basePath must match the repo name.
           NEXT_PUBLIC_BASE_PATH: /${{ github.event.repository.name }}
           NEXT_PUBLIC_ICE_CONFIG_URL: https://vucall.ukhelda.workers.dev/ice-servers
+          NEXT_PUBLIC_API_URL: https://vucall-backend.ukhelda.workers.dev
         run: bun run build
 
       - name: Upload artifact
