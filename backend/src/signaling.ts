@@ -1,0 +1,233 @@
+// Durable Object signaling 1:1.
+//
+// Satu instance DO per room (idFromName(room)). Maks 2 peer = 2 user
+// berbeda; reconnect user yang sama menggantikan koneksi lamanya.
+// Media WebRTC mengalir P2P antar-browser — DO ini hanya me-relay pesan
+// signaling kecil + envelope chat terenkripsi, tidak pernah media.
+//
+// Hibernation API (ctx.acceptWebSocket + handler webSocketMessage/Close):
+// saat tidak ada pesan, DO bisa hibernate sehingga koneksi WS idle tidak
+// menghabiskan durasi berbayar. State per-socket disimpan lewat
+// serializeAttachment karena variabel instance hilang saat hibernasi.
+
+import type { Env } from "./types";
+
+export const MAX_FRAME_BYTES = 256 * 1024; // SDP bisa besar
+export const MAX_ENVELOPE_BYTES = 64 * 1024;
+
+const SIGNAL_TYPES = new Set([
+  "offer",
+  "answer",
+  "ice",
+  "renegotiate-request",
+  "reaction",
+]);
+
+interface Attachment {
+  userId: string;
+  room: string;
+  caller: boolean;
+  /** Socket yang ditolak (room penuh) — bukan peer, abaikan di semua logika. */
+  rejected?: boolean;
+}
+
+const encoder = new TextEncoder();
+
+function send(ws: WebSocket, payload: unknown): void {
+  try {
+    ws.send(JSON.stringify(payload));
+  } catch {
+    // Socket sudah tertutup; webSocketClose akan membersihkan sisanya.
+  }
+}
+
+export class SignalingRoom {
+  constructor(
+    private ctx: DurableObjectState,
+    private env: Env,
+  ) {}
+
+  private attachment(ws: WebSocket): Attachment | null {
+    try {
+      return (ws.deserializeAttachment() as Attachment | null) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Socket peer aktif (bukan yang ditolak), opsional kecuali satu socket. */
+  private peers(except?: WebSocket): { ws: WebSocket; att: Attachment }[] {
+    const out: { ws: WebSocket; att: Attachment }[] = [];
+    for (const ws of this.ctx.getWebSockets()) {
+      if (ws === except) continue;
+      const att = this.attachment(ws);
+      if (att && !att.rejected) out.push({ ws, att });
+    }
+    return out;
+  }
+
+  async fetch(request: Request): Promise<Response> {
+    if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
+      return new Response(JSON.stringify({ error: "expected_websocket" }), {
+        status: 426,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+    // Header ini dipasang Worker setelah token sesi terverifikasi ke D1.
+    // DO hanya bisa dijangkau lewat binding Worker, jadi header internal
+    // ini tidak bisa dipalsukan client.
+    const userId = request.headers.get("x-vucall-user-id");
+    const room = request.headers.get("x-vucall-room");
+    if (!userId || !room) {
+      return new Response(JSON.stringify({ error: "unauthorized" }), {
+        status: 401,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
+
+    const pair = new WebSocketPair();
+    const client = pair[0];
+    const server = pair[1];
+
+    const existing = this.peers();
+    const sameUser = existing.filter((p) => p.att.userId === userId);
+    const others = existing.filter((p) => p.att.userId !== userId);
+
+    if (sameUser.length === 0 && others.length >= 2) {
+      // Room penuh: terima sebentar agar client menerima {kind:'room-full'}
+      // yang bisa dibaca, lalu tutup. Ditandai rejected agar tidak dihitung
+      // sebagai peer dan tidak memicu peer-left.
+      this.ctx.acceptWebSocket(server);
+      server.serializeAttachment({ userId, room, caller: false, rejected: true } satisfies Attachment);
+      send(server, { kind: "room-full", room });
+      server.close(1008, "room-full");
+      return new Response(null, { status: 101, webSocket: client });
+    }
+
+    // youAreCaller = peer pertama. Reconnect mewarisi peran koneksi lama;
+    // pendatang pertama di room kosong adalah caller.
+    const caller =
+      sameUser.length > 0 ? sameUser.some((p) => p.att.caller) : others.length === 0;
+
+    this.ctx.acceptWebSocket(server);
+    server.serializeAttachment({ userId, room, caller } satisfies Attachment);
+
+    // Reconnect user sama menggantikan koneksi lama.
+    for (const old of sameUser) {
+      try {
+        old.ws.close(1000, "replaced");
+      } catch {
+        /* sudah tertutup */
+      }
+    }
+
+    send(server, {
+      kind: "joined",
+      room,
+      you: userId,
+      youAreCaller: caller,
+      peers: others.map((p) => p.att.userId),
+    });
+    for (const other of others) {
+      send(other.ws, { kind: "peer-joined", room, from: userId });
+    }
+
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    const att = this.attachment(ws);
+    if (!att || att.rejected) return;
+
+    if (typeof message !== "string") {
+      send(ws, { kind: "error", error: "binary_not_supported" });
+      return;
+    }
+    if (encoder.encode(message).byteLength > MAX_FRAME_BYTES) {
+      send(ws, { kind: "error", error: "frame_too_large" });
+      ws.close(1009, "frame-too-large");
+      return;
+    }
+
+    let msg: Record<string, unknown>;
+    try {
+      const parsed: unknown = JSON.parse(message);
+      if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+        throw new Error("not an object");
+      }
+      msg = parsed as Record<string, unknown>;
+    } catch {
+      send(ws, { kind: "error", error: "invalid_json" });
+      return;
+    }
+
+    switch (msg.kind) {
+      case "ping":
+        send(ws, { kind: "pong" });
+        return;
+
+      case "signal": {
+        if (typeof msg.type !== "string" || !SIGNAL_TYPES.has(msg.type)) {
+          send(ws, { kind: "error", error: "unknown_signal_type" });
+          return;
+        }
+        if (!("data" in msg)) {
+          send(ws, { kind: "error", error: "missing_data" });
+          return;
+        }
+        for (const peer of this.peers(ws)) {
+          if (peer.att.userId === att.userId) continue;
+          send(peer.ws, {
+            kind: "signal",
+            type: msg.type,
+            data: msg.data,
+            from: att.userId,
+          });
+        }
+        return;
+      }
+
+      case "chat": {
+        if (typeof msg.envelope !== "string" || msg.envelope.length === 0) {
+          send(ws, { kind: "error", error: "invalid_envelope" });
+          return;
+        }
+        if (encoder.encode(msg.envelope).byteLength > MAX_ENVELOPE_BYTES) {
+          send(ws, { kind: "error", error: "envelope_too_large" });
+          return;
+        }
+        for (const peer of this.peers(ws)) {
+          if (peer.att.userId === att.userId) continue;
+          send(peer.ws, { kind: "chat", envelope: msg.envelope, from: att.userId });
+        }
+        return;
+      }
+
+      default:
+        send(ws, { kind: "error", error: "unknown_kind" });
+    }
+  }
+
+  async webSocketClose(ws: WebSocket): Promise<void> {
+    const att = this.attachment(ws);
+    if (!att || att.rejected) return;
+
+    const remaining = this.peers(ws);
+    // Bila user yang sama masih punya koneksi pengganti, ini bukan "pergi".
+    if (remaining.some((p) => p.att.userId === att.userId)) return;
+
+    for (const peer of remaining) {
+      // Jaga invariant tepat satu caller: bila caller pergi, peer yang
+      // tersisa naik jadi caller agar pendatang berikutnya bukan caller
+      // juga (menghindari dua-duanya menunggu / glare tanpa penengah).
+      if (att.caller && !peer.att.caller) {
+        peer.ws.serializeAttachment({ ...peer.att, caller: true });
+      }
+      send(peer.ws, { kind: "peer-left", room: att.room, from: att.userId });
+    }
+  }
+
+  async webSocketError(_ws: WebSocket, _error: unknown): Promise<void> {
+    // webSocketClose menyusul setelah error; pembersihan di sana.
+  }
+}

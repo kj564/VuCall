@@ -1,0 +1,32 @@
+# VuCall backend — Cloudflare Worker + D1 + Durable Object signaling.
+# Deploy: lihat README.md. JANGAN commit database_id asli? (ID D1 bukan
+# rahasia, tapi placeholder ini memang harus diganti hasil `wrangler d1 create`.)
+
+name = "vucall-backend"
+main = "src/index.ts"
+compatibility_date = "2025-06-01"
+
+# Origin frontend yang diizinkan CORS. "*" hanya untuk dev lokal.
+# Produksi: isi origin GitHub Pages, mis. "https://kj564.github.io"
+# (boleh beberapa origin dipisah koma).
+[vars]
+ALLOWED_ORIGIN = "*"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "vucall"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+migrations_dir = "migrations"
+
+[[durable_objects.bindings]]
+name = "SIGNALING"
+class_name = "SignalingRoom"
+
+# new_sqlite_classes: Durable Object berbasis SQLite — syarat agar DO
+# bisa dipakai di Workers Free plan.
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["SignalingRoom"]
+
+[observability]
+enabled = true
