@@ -135,6 +135,7 @@ export function MessengerApp() {
   const [error, setError] = React.useState<string | null>(null)
   const [settingsOpen, setSettingsOpen] = React.useState(false)
   const [roomCodeOpen, setRoomCodeOpen] = React.useState(false)
+  const [dismissedCalls, setDismissedCalls] = React.useState<Set<string>>(new Set())
   const previewCacheRef = React.useRef(new Map<string, string>())
   const typingTimeoutRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
 
@@ -504,6 +505,13 @@ export function MessengerApp() {
     )
   })
   const activeContacts = contacts.filter((contact) => isOnline(contact.lastSeenAt))
+  const incomingCall = calls.find(
+    (call) =>
+      call.direction === 'incoming' &&
+      call.status === 'ringing' &&
+      Date.now() - call.createdAt < 90_000 &&
+      !dismissedCalls.has(call.id),
+  )
 
   return (
     <main className="h-[100dvh] overflow-hidden bg-black text-[#e4e6eb]">
@@ -774,6 +782,51 @@ export function MessengerApp() {
           )}
         </section>
       </div>
+
+      {incomingCall ? (
+        <div className="fixed inset-x-3 top-3 z-50 mx-auto flex max-w-md items-center gap-3 rounded-[28px] bg-[#242526] p-4 shadow-2xl ring-1 ring-white/10">
+          <Avatar user={incomingCall.peer} size="lg" />
+          <div className="min-w-0 flex-1">
+            <p className="truncate font-semibold text-white">{incomingCall.peer.displayName}</p>
+            <p className="text-sm text-white/55">
+              Panggilan {incomingCall.mode === 'video' ? 'video' : 'suara'} masuk…
+            </p>
+          </div>
+          <button
+            type="button"
+            aria-label="Tolak panggilan"
+            onClick={() => {
+              setDismissedCalls((previous) => new Set(previous).add(incomingCall.id))
+              void api.updateCall(token, incomingCall.id, 'declined').catch(() => {})
+            }}
+            className="flex size-12 items-center justify-center rounded-full bg-[#f02849] text-white"
+          >
+            <Phone className="size-5 rotate-[135deg] fill-current" aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            aria-label="Jawab panggilan"
+            onClick={() => {
+              const params = new URLSearchParams({
+                room: pairRoomId(user.id, incomingCall.peer.id),
+                peer: incomingCall.peer.id,
+                name: incomingCall.peer.displayName,
+                mode: incomingCall.mode,
+                direction: 'incoming',
+                callId: incomingCall.id,
+              })
+              router.push(`/?${params.toString()}`)
+            }}
+            className="flex size-12 items-center justify-center rounded-full bg-[#31a24c] text-white"
+          >
+            {incomingCall.mode === 'video' ? (
+              <Video className="size-6 fill-current" aria-hidden="true" />
+            ) : (
+              <Phone className="size-5 fill-current" aria-hidden="true" />
+            )}
+          </button>
+        </div>
+      ) : null}
 
       {settingsOpen ? (
         <SettingsDialog

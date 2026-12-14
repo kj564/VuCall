@@ -21,6 +21,9 @@ export type PreJoinProps = {
   camOn: boolean
   mirror: boolean
   roomId: string
+  displayName?: string
+  mode?: 'audio' | 'video'
+  onBack?: () => void
   onToggleMic: () => void
   onToggleCam: () => void
   onToggleMirror: () => void
@@ -36,6 +39,9 @@ export function PreJoin({
   camOn,
   mirror,
   roomId,
+  displayName,
+  mode = 'video',
+  onBack,
   onToggleMic,
   onToggleCam,
   onToggleMirror,
@@ -47,20 +53,21 @@ export function PreJoin({
   return (
     <main className="flex min-h-[100dvh] w-full flex-col bg-black text-white">
       <header className="mx-auto flex w-full max-w-6xl items-center gap-3 px-4 py-3 sm:px-6">
-        <a
-          href="/"
+        <button
+          type="button"
+          onClick={onBack}
           aria-label="Kembali ke daftar chat"
           className="flex size-10 shrink-0 items-center justify-center rounded-full text-[#2d88ff] transition hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0084ff]"
         >
           <ArrowLeft className="size-6" aria-hidden="true" />
-        </a>
+        </button>
         <span className="relative flex size-11 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-[#0084ff] via-[#7b2ff7] to-[#f107a3] text-sm font-bold">
-          {roomId.slice(0, 2).toUpperCase() || 'VC'}
+          {(displayName || roomId).slice(0, 2).toUpperCase() || 'VC'}
           <span className="absolute bottom-0 right-0 size-3 rounded-full border-2 border-black bg-[#31a24c]" />
         </span>
         <div className="min-w-0 flex-1">
-          <h1 className="truncate text-[17px] font-semibold leading-5">{roomId}</h1>
-          <p className="truncate text-[13px] text-white/50">Siap untuk video call</p>
+          <h1 className="truncate text-[17px] font-semibold leading-5">{displayName || roomId}</h1>
+          <p className="truncate text-[13px] text-white/50">{mode === 'audio' ? 'Siap untuk panggilan suara' : 'Siap untuk video call'}</p>
         </div>
         <button
           type="button"
@@ -158,7 +165,7 @@ export function PreJoin({
         <aside className="rounded-[28px] bg-[#242526] p-5 shadow-2xl shadow-black/40 sm:p-6">
           <div className="text-center lg:text-left">
             <span className="mx-auto flex size-16 items-center justify-center rounded-full bg-gradient-to-br from-[#0084ff] to-[#7b2ff7] text-lg font-bold lg:mx-0">
-              {roomId.slice(0, 2).toUpperCase() || 'VC'}
+              {(displayName || roomId).slice(0, 2).toUpperCase() || 'VC'}
             </span>
             <h2 className="mt-4 text-xl font-bold tracking-[-0.01em]">Sebelum terhubung</h2>
             <p className="mt-1 text-sm leading-5 text-white/55">
@@ -222,7 +229,7 @@ export function PreJoin({
             className="mt-6 flex h-12 w-full items-center justify-center gap-2 rounded-full bg-[#0084ff] px-5 text-[15px] font-semibold text-white transition hover:bg-[#0073e6] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0084ff] focus-visible:ring-offset-2 focus-visible:ring-offset-[#242526]"
           >
             <PhoneCall className="size-5" aria-hidden="true" />
-            Bergabung ke panggilan
+            {mode === 'audio' ? 'Mulai panggilan suara' : 'Bergabung ke panggilan'}
           </button>
           <p className="mt-3 text-center text-xs leading-5 text-white/40">
             Bagikan tautan undangan agar orang yang kamu hubungi masuk ke ruang yang sama.

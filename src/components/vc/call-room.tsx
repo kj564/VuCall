@@ -10,6 +10,7 @@ import {
   Minimize2,
   PhoneOff,
   Share2,
+  Sparkles,
 } from 'lucide-react'
 import { api } from '@/lib/api'
 import { ensureCrypto, useAuthStore } from '@/lib/auth'
@@ -26,6 +27,7 @@ import { ReconnectingOverlay } from './reconnecting-overlay'
 import { CallTimer } from './call-timer'
 import { QualityBars } from './quality-bars'
 import { PreJoin } from './pre-join'
+import { ReactionsOverlay, ReactionPicker } from './reactions-overlay'
 
 // iOS Safari exposes Picture-in-Picture via webkit-prefixed methods that
 // aren't in the standard lib typings.
@@ -80,6 +82,11 @@ export function CallRoom() {
   const router = useRouter()
   const searchParams = useSearchParams()
   const roomId = searchParams.get('room') || ''
+  const peerParamId = searchParams.get('peer') || ''
+  const peerName = searchParams.get('name') || roomId
+  const callMode = searchParams.get('mode') === 'audio' ? 'audio' : 'video'
+  const callDirection = searchParams.get('direction') === 'incoming' ? 'incoming' : 'outgoing'
+  const callId = searchParams.get('callId') || ''
   const { toast } = useToast()
 
   const {
@@ -120,6 +127,9 @@ export function CallRoom() {
     unreadCount,
     setChatOpen,
     pushChat,
+    reactions,
+    pushReaction,
+    dropReaction,
   } = useVCStore()
   const peerPubKeyRef = useRef<Uint8Array | null>(null)
   const peerIdRef = useRef<string | null>(null)
@@ -143,6 +153,7 @@ export function CallRoom() {
   const [copied, setCopied] = useState(false)
   const [joined, setJoined] = useState(false)
   const [canSwitchCamera, setCanSwitchCamera] = useState(false)
+  const [showEffects, setShowEffects] = useState(false)
 
   // Detect whether the current device exposes more than one camera.
   useEffect(() => {
@@ -182,8 +193,11 @@ export function CallRoom() {
       }
       mediaRef.current = acq
       mediaCleanupRef.current = acq.cleanup
+      if (callMode === 'audio') {
+        acq.stream.getVideoTracks().forEach((track) => { track.enabled = false })
+      }
       setLocalStream(acq.stream)
-      setCam(acq.camEnabled)
+      setCam(callMode === 'audio' ? false : acq.camEnabled)
     })
     return () => {
       disposed = true
@@ -191,9 +205,9 @@ export function CallRoom() {
       mediaCleanupRef.current = null
       mediaRef.current = null
     }
-  }, [roomId])
+  }, [roomId, callMode])
 
-  // Connect MQTT signaling after "Join call". The CallManager is created when
+  // Connect Worker signaling after "Join call". The CallManager is created when
   // a peer is DISCOVERED (onPeerJoined) — serverless, symmetric glare.
   useEffect(() => {
     if (!roomId || !joined) return
@@ -208,7 +222,13 @@ export function CallRoom() {
         onStatus: (st: CallStatus, detail?: string) => {
           if (disposed) return
           setStatus(st, detail)
-          if (st === 'connected') startCallTimer()
+          if (st === 'connected') {
+            startCallTimer()
+            const { token } = useAuthStore.getState()
+            if (token && callId && callDirection === 'incoming') {
+              void api.updateCall(token, callId, 'answered').catch(() => {})
+            }
+          }
         },
         onReconnectAttempt: (n: number) => {
           if (!disposed) setReconnectAttempt(n)
@@ -297,6 +317,13 @@ export function CallRoom() {
         managerRef.current?.onPeerLeft()
       },
       onSignal: (msg: IncomingSignal) => {
+        if (msg.type === 'reaction') {
+          const data = msg.data as { emoji?: unknown }
+          if (typeof data.emoji === 'string') {
+            pushReaction({ id: crypto.randomUUID(), emoji: data.emoji, from: 'peer', ts: Date.now() })
+          }
+          return
+        }
         if (managerRef.current) {
           void managerRef.current.handleSignal(msg)
         } else {
@@ -324,7 +351,7 @@ export function CallRoom() {
       pendingSignals.current = []
     }
      
-  }, [roomId, joined])
+  }, [roomId, joined, callId, callDirection])
 
   // Attach native Picture-in-Picture listeners to the remote <video> so the
   // toolbar reflects real OS PiP state (e.g. when the user closes the floating
@@ -382,7 +409,17 @@ export function CallRoom() {
     }
     managerRef.current?.close()
     signalingRef.current?.leaveRoom()
-    router.push('/')
+    const { token } = useAuthStore.getState()
+    if (token && callId) {
+      const nextStatus = callDirection === 'incoming' && !connected ? 'declined' : 'ended'
+      void api.updateCall(token, callId, nextStatus).catch(() => {})
+    }
+    router.push(peerParamId ? `/?chat=${encodeURIComponent(peerParamId)}` : '/')
+  }
+
+  function handleReaction(emoji: string) {
+    pushReaction({ id: crypto.randomUUID(), emoji, from: 'me', ts: Date.now() })
+    signalingRef.current?.sendSignal('reaction', { emoji })
   }
 
   /** Mic/camera toggles work in BOTH pre-join (no manager yet) and in-call:
@@ -569,6 +606,9 @@ export function CallRoom() {
         camOn={camOn}
         mirror={mirror}
         roomId={roomId}
+        displayName={peerName}
+        mode={callMode}
+        onBack={() => router.push(peerParamId ? `/?chat=${encodeURIComponent(peerParamId)}` : '/')}
         onToggleMic={handleToggleMic}
         onToggleCam={handleToggleCam}
         onToggleMirror={handleToggleMirror}
@@ -622,14 +662,14 @@ export function CallRoom() {
             placeholder={
               <div className="flex h-full w-full flex-col items-center justify-center gap-4 bg-[radial-gradient(circle_at_50%_38%,rgba(0,132,255,0.22),transparent_24rem)] px-6 text-center">
                 <div className="relative flex size-24 items-center justify-center rounded-full bg-gradient-to-br from-[#0084ff] via-[#7b2ff7] to-[#f107a3] text-2xl font-bold shadow-2xl shadow-[#0084ff]/20">
-                  {roomId.slice(0, 2).toUpperCase() || 'VC'}
+                  {peerName.slice(0, 2).toUpperCase() || 'VC'}
                   <span className="absolute bottom-1 right-1 size-6 rounded-full border-4 border-black bg-[#31a24c]" />
                 </div>
                 <div>
-                  <p className="text-lg font-semibold">{roomId}</p>
+                  <p className="text-lg font-semibold">{peerName}</p>
                   <p className="mt-1 text-sm text-white/60">
                   {showWaiting
-                    ? 'Menunggu teman bergabung…'
+                    ? callMode === 'audio' ? 'Memanggil…' : 'Menunggu teman bergabung…'
                     : requestingMedia
                       ? 'Menyiapkan kamera dan mikrofon…'
                       : 'Menghubungkan…'}
@@ -673,13 +713,13 @@ export function CallRoom() {
         <div className="pointer-events-none absolute inset-x-0 top-0 z-20 bg-gradient-to-b from-black/70 via-black/35 to-transparent px-4 pb-10 pt-3 sm:px-5">
           <div className="flex items-center gap-3">
             <span className="relative flex size-11 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-[#0084ff] via-[#7b2ff7] to-[#f107a3] text-sm font-bold">
-              {roomId.slice(0, 2).toUpperCase() || 'VC'}
+              {peerName.slice(0, 2).toUpperCase() || 'VC'}
               <span className={cn('absolute bottom-0 right-0 size-3 rounded-full border-2 border-black', connected ? 'bg-[#31a24c]' : showReconnecting ? 'bg-amber-400' : 'bg-white/40')} />
             </span>
             <div className="min-w-0">
-              <p className="truncate text-[15px] font-semibold leading-5">{roomId}</p>
+              <p className="truncate text-[15px] font-semibold leading-5">{peerName}</p>
               <div className="flex items-center gap-1.5 text-xs text-white/70">
-                <span>{connected ? 'Terhubung' : showReconnecting ? 'Menyambungkan kembali' : showWaiting ? 'Menunggu teman bergabung' : 'Menghubungkan'}</span>
+                <span>{connected ? 'Terhubung' : showReconnecting ? 'Menyambungkan kembali' : showWaiting ? callMode === 'audio' ? 'Memanggil' : 'Menunggu teman bergabung' : 'Menghubungkan'}</span>
                 {connected && (
                   <>
                     <span className="text-white/35">·</span>
@@ -699,7 +739,16 @@ export function CallRoom() {
           reason={showReconnecting ? statusDetail : undefined}
         />
 
+        <ReactionsOverlay reactions={reactions} onDone={dropReaction} />
+
+        {showEffects ? (
+          <div className="absolute bottom-24 left-1/2 z-30 -translate-x-1/2">
+            <ReactionPicker onSend={handleReaction} disabled={!connected} />
+          </div>
+        ) : null}
+
         <ChatPanel
+          peerName={peerName}
           open={chatOpen}
           messages={chatMessages}
           onClose={() => setChatOpen(false)}
@@ -724,6 +773,9 @@ export function CallRoom() {
           canSwitchCamera={canSwitchCamera}
           disabled={!joined || showFailed || showEnded}
         />
+        <button type="button" onClick={() => setShowEffects(!showEffects)} aria-label="Efek dan reaksi" aria-pressed={showEffects} title="Efek dan reaksi" className={cn('flex size-11 shrink-0 items-center justify-center rounded-full bg-black/55 text-white shadow-2xl shadow-black/40 ring-1 ring-white/10 backdrop-blur-2xl transition hover:bg-black/70 sm:size-12', showEffects && 'bg-white text-black hover:bg-white/90')}>
+          <Sparkles className="size-5" />
+        </button>
         <button type="button" onClick={togglePiP} aria-label={pipActive ? 'Keluar dari Picture-in-Picture' : 'Picture-in-Picture'} aria-pressed={pipActive} title="Picture-in-Picture" className={cn('flex size-11 shrink-0 items-center justify-center rounded-full bg-black/55 text-white shadow-2xl shadow-black/40 ring-1 ring-white/10 backdrop-blur-2xl transition hover:bg-black/70 sm:size-12', pipActive && 'bg-white text-black hover:bg-white/90')}>
           <Minimize2 className="size-5" />
         </button>
