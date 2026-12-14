@@ -18,6 +18,7 @@ export type ApiUser = {
   email: string
   displayName: string
   identityPublicKey: string | null
+  lastSeenAt?: number | null
 }
 
 export type StoredMessage = {
@@ -28,6 +29,29 @@ export type StoredMessage = {
   envelope: string
   createdAt: number
   deliveredAt: number | null
+}
+
+export type ConversationSummary = {
+  user: ApiUser
+  latestMessage: StoredMessage | null
+  unreadCount: number
+  lastMessageAt: number | null
+}
+
+export type CallMode = 'audio' | 'video'
+export type CallStatus = 'ringing' | 'answered' | 'ended' | 'missed' | 'declined'
+
+export type CallRecord = {
+  id: string
+  callerId: string
+  calleeId: string
+  peer: ApiUser
+  direction: 'outgoing' | 'incoming'
+  mode: CallMode
+  status: CallStatus
+  createdAt: number
+  answeredAt: number | null
+  endedAt: number | null
 }
 
 export class ApiError extends Error {
@@ -87,7 +111,7 @@ export const api = {
   removeContact: (token: string, contactId: string) =>
     request(`/api/contacts/${encodeURIComponent(contactId)}`, { method: 'DELETE', token }),
   sendMessage: (token: string, recipientId: string, envelope: string) =>
-    request<{ message: StoredMessage }>('/api/messages', {
+    request<{ id: string; createdAt: number; message: StoredMessage }>('/api/messages', {
       method: 'POST',
       token,
       body: { recipientId, envelope },
@@ -99,6 +123,23 @@ export const api = {
     ),
   ackMessages: (token: string, ids: string[]) =>
     request('/api/messages/ack', { method: 'POST', token, body: { ids } }),
+  listConversations: (token: string) =>
+    request<{ conversations: ConversationSummary[] }>('/api/conversations', { token }),
+  presence: (token: string) =>
+    request<{ ok: true; lastSeenAt: number }>('/api/presence', { method: 'POST', token }),
+  listCalls: (token: string) => request<{ calls: CallRecord[] }>('/api/calls', { token }),
+  createCall: (token: string, calleeId: string, mode: CallMode) =>
+    request<{ call: CallRecord }>('/api/calls', {
+      method: 'POST',
+      token,
+      body: { calleeId, mode },
+    }),
+  updateCall: (token: string, callId: string, status: CallStatus) =>
+    request<{ call: CallRecord }>(`/api/calls/${encodeURIComponent(callId)}`, {
+      method: 'PATCH',
+      token,
+      body: { status },
+    }),
 }
 
 /** WebSocket URL for the signaling Durable Object. */
@@ -112,4 +153,11 @@ export function signalingWsUrl(room: string, token: string): string {
 export function pairRoomId(a: string, b: string): string {
   const [x, y] = [a, b].sort()
   return `pair:${x}:${y}`
+}
+
+/** Separate authenticated room for typing presence. Keeping it apart from
+ * the call room prevents opening a thread from looking like joining a call. */
+export function chatRoomId(a: string, b: string): string {
+  const [x, y] = [a, b].sort()
+  return `chat:pair:${x}:${y}`
 }

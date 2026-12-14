@@ -23,6 +23,7 @@ export type SignalType =
   | 'renegotiate-request'
   | 'chat'
   | 'reaction'
+  | 'typing'
 
 export type PeerJoinedInfo = { from: string; polite: boolean }
 export type PeerLeftInfo = { from: string }

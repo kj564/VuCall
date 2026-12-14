@@ -61,6 +61,7 @@ type AuthState = {
   init: () => Promise<void>
   register: (email: string, password: string, displayName: string) => Promise<void>
   login: (email: string, password: string) => Promise<void>
+  unlock: (password: string) => Promise<void>
   logout: () => Promise<void>
 }
 
@@ -143,6 +144,12 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     const identity = await establishIdentity(token, user, password)
     saveJson(SESSION_KEY, { token, user } satisfies StoredSession)
     set({ token, user: { ...user, identityPublicKey: toB64(identity.publicKey) }, ...identity })
+  },
+
+  unlock: async (password) => {
+    const current = get().user
+    if (!current) throw new Error('Sesi tidak ditemukan. Masuk kembali.')
+    await get().login(current.email, password)
   },
 
   logout: async () => {
