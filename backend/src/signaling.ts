@@ -21,7 +21,35 @@ const SIGNAL_TYPES = new Set([
   "ice",
   "renegotiate-request",
   "reaction",
+  "typing",
 ]);
+
+/**
+ * Room chat khusus `chat:pair:<idA>:<idB>` (divalidasi Worker: hanya dua
+ * user bernama, UUID terurut). Typing HANYA boleh di room ini, dan sinyal
+ * panggilan (offer/answer/ice/...) TIDAK boleh di room ini — isolasi dua
+ * arah agar indikator mengetik tidak pernah mengganggu signaling call di
+ * room `pair:` dan sebaliknya.
+ */
+function isChatRoom(room: string): boolean {
+  return room.startsWith("chat:pair:");
+}
+
+/**
+ * Normalisasi data typing menjadi boolean. Client boleh mengirim boolean
+ * langsung atau objek kecil {isTyping: boolean} / {typing: boolean};
+ * yang di-relay selalu boolean agar bentuknya pasti untuk penerima.
+ * Return null bila tidak valid.
+ */
+function normalizeTypingData(data: unknown): boolean | null {
+  if (typeof data === "boolean") return data;
+  if (typeof data === "object" && data !== null && !Array.isArray(data)) {
+    const obj = data as Record<string, unknown>;
+    if (typeof obj.isTyping === "boolean") return obj.isTyping;
+    if (typeof obj.typing === "boolean") return obj.typing;
+  }
+  return null;
+}
 
 interface Attachment {
   userId: string;
@@ -175,12 +203,28 @@ export class SignalingRoom {
           send(ws, { kind: "error", error: "missing_data" });
           return;
         }
+        let data: unknown = msg.data;
+        if (msg.type === "typing") {
+          if (!isChatRoom(att.room)) {
+            send(ws, { kind: "error", error: "typing_not_allowed_in_room" });
+            return;
+          }
+          const typing = normalizeTypingData(msg.data);
+          if (typing === null) {
+            send(ws, { kind: "error", error: "invalid_typing_data" });
+            return;
+          }
+          data = typing;
+        } else if (isChatRoom(att.room)) {
+          send(ws, { kind: "error", error: "signal_not_allowed_in_chat_room" });
+          return;
+        }
         for (const peer of this.peers(ws)) {
           if (peer.att.userId === att.userId) continue;
           send(peer.ws, {
             kind: "signal",
             type: msg.type,
-            data: msg.data,
+            data,
             from: att.userId,
           });
         }

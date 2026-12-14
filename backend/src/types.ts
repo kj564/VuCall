@@ -11,6 +11,8 @@ export interface UserRow {
   display_name: string;
   identity_pubkey: string | null;
   created_at: number;
+  /** Epoch ms terakhir terlihat; 0/null = belum pernah (migration 0002). */
+  last_seen_at: number | null;
 }
 
 export interface PublicUser {
@@ -18,6 +20,8 @@ export interface PublicUser {
   email: string;
   displayName: string;
   identityPublicKey: string | null;
+  /** Epoch ms terakhir terlihat (presence), null bila belum pernah. */
+  lastSeenAt: number | null;
 }
 
 export function toPublicUser(row: UserRow): PublicUser {
@@ -26,5 +30,8 @@ export function toPublicUser(row: UserRow): PublicUser {
     email: row.email,
     displayName: row.display_name,
     identityPublicKey: row.identity_pubkey,
+    // Kolom DEFAULT 0 untuk user lama sebelum migration 0002; 0 bukan
+    // timestamp yang masuk akal, jadi tampilkan sebagai null.
+    lastSeenAt: row.last_seen_at && row.last_seen_at > 0 ? row.last_seen_at : null,
   };
 }

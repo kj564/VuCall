@@ -25,9 +25,11 @@ Browser (GitHub Pages, statis)
 
 - **Worker** (`src/index.ts`) — API JSON + CORS, verifikasi token sesi,
   pintu masuk WebSocket.
-- **D1** (`migrations/0001_init.sql`) — `users`, `sessions`, `contacts`,
-  `messages`. Kolom `messages.envelope` adalah ciphertext JSON dari client,
-  disimpan apa adanya; server tidak bisa (dan tidak mencoba) membacanya.
+- **D1** (`migrations/0001_init.sql`, `0002_messenger_ux.sql`) — `users`
+  (termasuk `last_seen_at` untuk presence), `sessions`, `contacts`,
+  `messages`, `calls` (metadata riwayat panggilan 1:1). Kolom
+  `messages.envelope` adalah ciphertext JSON dari client, disimpan apa
+  adanya; server tidak bisa (dan tidak mencoba) membacanya.
 - **Durable Object `SignalingRoom`** (`src/signaling.ts`) — satu instance per
   room, maks 2 peer (2 user berbeda). Memakai **WebSocket Hibernation API**
   (`ctx.acceptWebSocket`) sehingga koneksi idle tidak menghabiskan durasi
@@ -47,16 +49,27 @@ HTTP yang sesuai (400 validasi, 401 belum login, 404 tidak ditemukan,
 | GET | `/api/me` | Bearer | `{user}` |
 | PUT | `/api/me/identity-key` | Bearer | `{publicKey}` base64 tepat 32 byte |
 | GET | `/api/users/search?q=<prefix-email>` | Bearer | Maks 20 hasil `{id, email, displayName, identityPublicKey}` |
-| POST | `/api/contacts` | Bearer | `{contactId}` |
-| GET | `/api/contacts` | Bearer | Kontak + `identityPublicKey` mereka |
-| DELETE | `/api/contacts/:id` | Bearer | `{ok, removed}` |
-| POST | `/api/messages` | Bearer | `{recipientId, envelope}` — envelope string ciphertext ≤ 64 KiB |
+| POST | `/api/contacts` | Bearer | `{contactId}` — timbal balik: kedua pihak saling jadi kontak (idempotent) |
+| GET | `/api/contacts` | Bearer | Kontak + `identityPublicKey` + `lastSeenAt` mereka |
+| DELETE | `/api/contacts/:id` | Bearer | `{ok, removed}` — hanya menghapus sisi pemanggil |
+| POST | `/api/messages` | Bearer | `{recipientId, envelope}` — envelope string ciphertext ≤ 64 KiB → `201 {id, createdAt, message}` |
 | GET | `/api/messages?with=<userId>&since=<epoch-ms>` | Bearer | Pesan dua arah, `created_at > since`, terurut naik, maks 200 |
 | POST | `/api/messages/ack` | Bearer | `{ids: [...]}` (maks 200) → tandai `delivered_at` |
+| POST | `/api/presence` | Bearer | Heartbeat: `last_seen_at = now` → `{ok, lastSeenAt}` |
+| GET | `/api/conversations` | Bearer | `{conversations: [{user, latestMessage, unreadCount, lastMessageAt}]}` — kontak ∪ lawan pesan, terbaru dulu, maks 500 |
+| POST | `/api/calls` | Bearer | `{calleeId, mode: "audio"\|"video"}` → `201 {call}` status `ringing` |
+| GET | `/api/calls` | Bearer | `{calls}` riwayat dua arah maks 100, tiap entri ada `peer` + `direction` |
+| PATCH | `/api/calls/:id` | Bearer | `{status}` — answered/declined/missed hanya callee dari ringing; ended kedua pihak dari ringing/answered |
 | GET | `/ws?room=<id>&token=<token>` | token query | Upgrade WebSocket signaling |
 
-`user` = `{id, email, displayName, identityPublicKey}` — hash password tidak
-pernah keluar dari server.
+`user` = `{id, email, displayName, identityPublicKey, lastSeenAt}` —
+`lastSeenAt` epoch ms atau `null` bila belum pernah terlihat; hash password
+tidak pernah keluar dari server. `call` = `{id, callerId, calleeId, mode,
+status, createdAt, answeredAt, endedAt, direction, peer}`;
+`answeredAt`/`endedAt` selalu diisi server. Di `conversations`,
+`latestMessage` adalah pesan terakhir dua arah (envelope tetap ciphertext,
+preview didekripsi client) atau `null`, dan `unreadCount` = pesan masuk
+yang belum di-ack (`delivered_at IS NULL`).
 
 ### Protokol WebSocket
 
@@ -64,6 +77,7 @@ Client → server:
 
 ```jsonc
 { "kind": "signal", "type": "offer" | "answer" | "ice" | "renegotiate-request" | "reaction", "data": … }
+{ "kind": "signal", "type": "typing", "data": true }   // hanya room chat:pair, lihat di bawah
 { "kind": "chat", "envelope": "<ciphertext>" }   // ≤ 64 KiB
 { "kind": "ping" }
 ```
@@ -80,6 +94,15 @@ Server → client:
 { "kind": "pong" }
 { "kind": "error", "error": "<kode>" }  // pesan tidak valid, tidak di-relay
 ```
+
+Room khusus: `pair:<idA>:<idB>` untuk panggilan dan
+`chat:pair:<idA>:<idB>` untuk chat/typing — keduanya hanya bisa dimasuki
+dua user bernama (divalidasi Worker; `chat:pair` mewajibkan dua UUID
+berbeda terurut naik, bentuk `chat:` lain ditolak 400). Sinyal `typing`
+hanya boleh di room `chat:pair` (data boolean atau `{isTyping: boolean}`,
+di-relay selalu sebagai boolean), dan sinyal panggilan
+(offer/answer/ice/…) tidak boleh di room `chat:pair` — isolasi dua arah
+agar typing tidak mengganggu signaling call.
 
 Aturan room: maks 2 user berbeda; reconnect user yang sama menggantikan
 koneksi lamanya (peran caller dipertahankan, peer lain tidak menerima
@@ -116,7 +139,8 @@ maks 256 KiB (SDP bisa besar); tipe tak dikenal ditolak dengan
   Bearer token (bukan cookie), jadi CORS longgar tidak membuka CSRF klasik,
   tapi tetap persempit di produksi.
 - **Rate limit**: fixed-window in-memory per isolate (auth 30/10 mnt per IP,
-  kirim pesan 120/mnt per user, search 60/mnt per user). Keterbatasan:
+  kirim pesan 120/mnt per user, search 60/mnt per user, presence 60/mnt per
+  user, buat panggilan 30/mnt per user). Keterbatasan:
   tidak dibagi antar-isolate/datacenter dan hilang saat isolate di-recycle —
   cukup meredam brute-force kasar, bukan pengganti Cloudflare Rate Limiting
   rules / Turnstile untuk produksi serius.
@@ -174,7 +198,8 @@ npx wrangler login
 npx wrangler d1 create vucall
 #   → salin database_id hasilnya ke wrangler.toml (ganti placeholder)
 #   → set ALLOWED_ORIGIN di wrangler.toml ke origin GitHub Pages
-npm run db:migrate:remote
+npm run db:migrate:remote   # WAJIB sebelum deploy Worker baru:
+                            # query user memilih users.last_seen_at (0002)
 npm run deploy
 ```
 
