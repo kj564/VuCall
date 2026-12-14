@@ -10,12 +10,12 @@ compatibility_date = "2025-06-01"
 # Produksi: isi origin GitHub Pages, mis. "https://kj564.github.io"
 # (boleh beberapa origin dipisah koma).
 [vars]
-ALLOWED_ORIGIN = "*"
+ALLOWED_ORIGIN = "https://kj564.github.io"
 
 [[d1_databases]]
 binding = "DB"
 database_name = "vucall"
-database_id = "REPLACE_WITH_D1_DATABASE_ID"
+database_id = "d649e386-b535-44ea-bbae-b9d232c3299b"
 migrations_dir = "migrations"
 
 [[durable_objects.bindings]]
