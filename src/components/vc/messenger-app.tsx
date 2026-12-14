@@ -137,6 +137,7 @@ export function MessengerApp() {
   const [roomCodeOpen, setRoomCodeOpen] = React.useState(false)
   const [dismissedCalls, setDismissedCalls] = React.useState<Set<string>>(new Set())
   const previewCacheRef = React.useRef(new Map<string, string>())
+  const contactsRef = React.useRef<ApiUser[]>([])
   const typingTimeoutRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
 
   React.useEffect(() => {
@@ -193,8 +194,11 @@ export function MessengerApp() {
       ])
 
       const nextContacts =
-        contactsResult.status === 'fulfilled' ? contactsResult.value.contacts : contacts
-      if (contactsResult.status === 'fulfilled') setContacts(nextContacts)
+        contactsResult.status === 'fulfilled' ? contactsResult.value.contacts : contactsRef.current
+      if (contactsResult.status === 'fulfilled') {
+        contactsRef.current = nextContacts
+        setContacts(nextContacts)
+      }
       if (callsResult.status === 'fulfilled') setCalls(callsResult.value.calls)
 
       let nextConversations: ConversationSummary[]
@@ -268,7 +272,7 @@ export function MessengerApp() {
     } finally {
       setLoading(false)
     }
-  }, [contacts, decryptEnvelope, token, user])
+  }, [decryptEnvelope, token, user])
 
   React.useEffect(() => {
     if (!token || !user) return
@@ -300,15 +304,13 @@ export function MessengerApp() {
     async (contact: ApiUser) => {
       if (!token || !user || !privateKey || !publicKey || !contact.identityPublicKey) return
       const { messages } = await api.listMessages(token, contact.id)
-      let next = loadChatHistory()
       const incomingIds: string[] = []
+      const decrypted: LocalMessage[] = []
       for (const stored of messages) {
         try {
           const payload = await decryptEnvelope(contact, stored.envelope)
           if (!payload) continue
-          next = upsertLocalMessage(
-            next,
-            contact.id,
+          decrypted.push(
             localMessageFromPayload(
               stored.id,
               stored.senderId === user.id ? 'me' : 'peer',
@@ -322,50 +324,66 @@ export function MessengerApp() {
           // Old identity key: keep the ciphertext inaccessible on this device.
         }
       }
-      persistHistory(next)
+      // Merge into current state (never replace from a stale snapshot) so
+      // overlapping syncs/sends cannot drop a just-arrived message.
+      setHistory((previous) => {
+        let next = previous
+        for (const message of decrypted) {
+          next = upsertLocalMessage(next, contact.id, message)
+        }
+        saveChatHistory(next)
+        return next
+      })
       if (incomingIds.length) {
         await api.ackMessages(token, incomingIds).catch(() => {})
         void refreshData()
       }
     },
-    [decryptEnvelope, persistHistory, privateKey, publicKey, refreshData, token, user],
+    [decryptEnvelope, privateKey, publicKey, refreshData, token, user],
   )
 
+  const activeContactRef = React.useRef<ApiUser | null>(null)
+  activeContactRef.current = activeContact
   React.useEffect(() => {
-    if (!activeContact) return
-    void syncThread(activeContact)
-    const timer = setInterval(() => void syncThread(activeContact), 3500)
+    if (!activeId) return
+    const run = () => {
+      const contact = activeContactRef.current
+      if (contact) void syncThread(contact)
+    }
+    run()
+    const timer = setInterval(run, 3500)
     return () => clearInterval(timer)
-  }, [activeContact, syncThread])
+  }, [activeId, syncThread])
 
   // Typing presence uses its own authenticated pair room, separate from the
   // call room, so opening a thread never looks like joining a call.
   const typingSignalingRef = React.useRef<Signaling | null>(null)
   React.useEffect(() => {
-    if (!activeContact || !token || !user) return
+    if (!activeId || !token || !user) return
+    const peerId = activeId
     const signaling = new Signaling({
       onSignal: (message) => {
         if (message.type !== 'typing') return
         const data = message.data as { typing?: unknown }
         setTypingByContact((previous) => ({
           ...previous,
-          [activeContact.id]: data.typing === true,
+          [peerId]: data.typing === true,
         }))
         if (typingTimeoutRef.current) clearTimeout(typingTimeoutRef.current)
         if (data.typing === true) {
           typingTimeoutRef.current = setTimeout(() => {
-            setTypingByContact((previous) => ({ ...previous, [activeContact.id]: false }))
+            setTypingByContact((previous) => ({ ...previous, [peerId]: false }))
           }, 2500)
         }
       },
     })
     typingSignalingRef.current = signaling
-    void signaling.joinRoom(chatRoomId(user.id, activeContact.id))
+    void signaling.joinRoom(chatRoomId(user.id, peerId))
     return () => {
       signaling.leaveRoom()
       signaling.disconnect()
       if (typingSignalingRef.current === signaling) typingSignalingRef.current = null
-      setTypingByContact((previous) => ({ ...previous, [activeContact.id]: false }))
+      setTypingByContact((previous) => ({ ...previous, [peerId]: false }))
     }
   }, [activeContact, token, user])
 
@@ -1312,6 +1330,7 @@ function PeoplePanel({
                   </span>
                   <button
                     type="button"
+                    aria-label={already ? `${result.displayName} sudah kontak` : `Tambah ${result.displayName}`}
                     disabled={already}
                     onClick={() =>
                       void api.addContact(token, result.id).then(() => {
