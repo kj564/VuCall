@@ -512,14 +512,14 @@ export function CallRoom() {
   if (showFailed || showEnded) {
     const isEnded = status === 'ended'
     return (
-      <div className="flex h-[100dvh] w-full flex-col items-center justify-center gap-4 bg-background p-6 text-center">
-        <div className="flex size-16 items-center justify-center rounded-full bg-card vc-shadow">
-          <PhoneOff className="size-7 text-destructive" />
+      <div className="flex h-[100dvh] w-full flex-col items-center justify-center gap-4 bg-black p-6 text-center text-white">
+        <div className="flex size-20 items-center justify-center rounded-full bg-[#242526] ring-1 ring-white/10">
+          <PhoneOff className="size-8 text-[#f02849]" />
         </div>
         <h1 className="text-xl font-bold">
           {isEnded ? 'Panggilan berakhir' : 'Tidak dapat memulai panggilan'}
         </h1>
-        <p className="max-w-sm text-sm text-muted-foreground">
+        <p className="max-w-sm text-sm leading-6 text-white/55">
           {isEnded
             ? 'Teman Anda telah meninggalkan panggilan.'
             : error || 'Terjadi masalah saat menghubungkan. Silakan coba lagi.'}
@@ -536,9 +536,9 @@ export function CallRoom() {
     )
   }
 
-  // ---- Active call: video takes the available space; essential controls live in a quiet side panel. ----
+  // ---- Active call: Messenger-style full-bleed remote video, floating PiP, bottom toolbar. ----
   return (
-    <div ref={wrapperRef} className="flex h-[100dvh] w-full overflow-hidden bg-[#101114] text-white">
+    <div ref={wrapperRef} className="relative flex h-[100dvh] w-full overflow-hidden bg-black text-white">
       <div className="relative min-w-0 flex-1 overflow-hidden bg-black">
         <div data-vc="remote" className="absolute inset-0">
           <VideoTile
@@ -548,20 +548,24 @@ export function CallRoom() {
             aria-label="Video lawan bicara"
             className="h-full w-full"
             placeholder={
-              <div className="flex h-full w-full flex-col items-center justify-center gap-3 bg-black px-6 text-center">
-                <div className="flex size-14 items-center justify-center rounded-full bg-white/10">
-                  <Share2 className="size-6 text-white/75" />
+              <div className="flex h-full w-full flex-col items-center justify-center gap-4 bg-[radial-gradient(circle_at_50%_38%,rgba(0,132,255,0.22),transparent_24rem)] px-6 text-center">
+                <div className="relative flex size-24 items-center justify-center rounded-full bg-gradient-to-br from-[#0084ff] via-[#7b2ff7] to-[#f107a3] text-2xl font-bold shadow-2xl shadow-[#0084ff]/20">
+                  {roomId.slice(0, 2).toUpperCase() || 'VC'}
+                  <span className="absolute bottom-1 right-1 size-6 rounded-full border-4 border-black bg-[#31a24c]" />
                 </div>
-                <p className="text-sm text-white/80">
+                <div>
+                  <p className="text-lg font-semibold">{roomId}</p>
+                  <p className="mt-1 text-sm text-white/60">
                   {showWaiting
                     ? 'Menunggu teman bergabung…'
                     : requestingMedia
                       ? 'Menyiapkan kamera dan mikrofon…'
                       : 'Menghubungkan…'}
-                </p>
+                  </p>
+                </div>
                 {showWaiting && (
-                  <button type="button" onClick={copyLink} className="mt-1 rounded-lg border border-white/15 px-3 py-2 text-xs text-white/90 hover:bg-white/10">
-                    {copied ? 'Tautan disalin' : 'Salin tautan undangan'}
+                  <button type="button" onClick={copyLink} className="mt-1 inline-flex items-center gap-2 rounded-full bg-[#0084ff] px-4 py-2 text-sm font-semibold text-white transition hover:bg-[#0073e6]">
+                    <Share2 className="size-4" aria-hidden="true" /> {copied ? 'Tautan disalin' : 'Salin tautan undangan'}
                   </button>
                 )}
               </div>
@@ -570,7 +574,7 @@ export function CallRoom() {
         </div>
 
         {!selfHidden ? (
-          <div data-vc="local" className="absolute right-3 top-3 z-20 aspect-[3/4] w-24 overflow-hidden rounded-xl border border-white/20 bg-zinc-900 sm:right-5 sm:top-5 sm:w-32">
+          <div data-vc="local" className="absolute right-3 top-20 z-20 aspect-[3/4] w-24 overflow-hidden rounded-[20px] bg-[#242526] shadow-2xl shadow-black/50 ring-1 ring-white/20 sm:right-5 sm:top-24 sm:w-36">
             <VideoTile
               stream={localStream}
               mirror={mirror && facing === 'user' && !sharing}
@@ -584,27 +588,37 @@ export function CallRoom() {
                 </div>
               }
             />
-            <button type="button" aria-label="Sembunyikan pratinjau lokal" onClick={() => setSelfHidden(true)} className="absolute right-1 top-1 flex size-6 items-center justify-center rounded-md bg-black/55 text-white hover:bg-black/75">
+            <button type="button" aria-label="Sembunyikan pratinjau lokal" onClick={() => setSelfHidden(true)} className="absolute right-1.5 top-1.5 flex size-7 items-center justify-center rounded-full bg-black/55 text-white backdrop-blur transition hover:bg-black/75">
               <EyeOff className="size-3.5" />
             </button>
           </div>
         ) : (
-          <button type="button" onClick={() => setSelfHidden(false)} className="absolute right-3 top-3 z-20 flex items-center gap-1.5 rounded-lg bg-black/55 px-3 py-2 text-xs text-white hover:bg-black/75">
+          <button type="button" onClick={() => setSelfHidden(false)} className="absolute right-3 top-20 z-20 flex items-center gap-1.5 rounded-full bg-black/55 px-3.5 py-2 text-xs font-medium text-white ring-1 ring-white/10 backdrop-blur transition hover:bg-black/75 sm:right-5 sm:top-24">
             <Eye className="size-4" /> Tampilkan kamera
           </button>
         )}
 
-        <div className="absolute left-1/2 top-3 z-20 flex -translate-x-1/2 items-center gap-2 rounded-lg bg-black/50 px-3 py-2 text-xs text-white/85">
-          <span className={cn('size-2 rounded-full', connected ? 'bg-emerald-400' : showReconnecting ? 'bg-amber-400' : 'bg-white/40')} />
-          <span>{connected ? 'Terhubung' : showReconnecting ? 'Menyambungkan kembali' : showWaiting ? 'Menunggu' : 'Menghubungkan'}</span>
-          {connected && (
-            <>
-              <span className="text-white/30">·</span>
-              <CallTimer startedAt={callStartedAt} running={connected} />
-              <span className="text-white/30">·</span>
-              <QualityBars quality={networkQuality} />
-            </>
-          )}
+        <div className="pointer-events-none absolute inset-x-0 top-0 z-20 bg-gradient-to-b from-black/70 via-black/35 to-transparent px-4 pb-10 pt-3 sm:px-5">
+          <div className="flex items-center gap-3">
+            <span className="relative flex size-11 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-[#0084ff] via-[#7b2ff7] to-[#f107a3] text-sm font-bold">
+              {roomId.slice(0, 2).toUpperCase() || 'VC'}
+              <span className={cn('absolute bottom-0 right-0 size-3 rounded-full border-2 border-black', connected ? 'bg-[#31a24c]' : showReconnecting ? 'bg-amber-400' : 'bg-white/40')} />
+            </span>
+            <div className="min-w-0">
+              <p className="truncate text-[15px] font-semibold leading-5">{roomId}</p>
+              <div className="flex items-center gap-1.5 text-xs text-white/70">
+                <span>{connected ? 'Terhubung' : showReconnecting ? 'Menyambungkan kembali' : showWaiting ? 'Menunggu teman bergabung' : 'Menghubungkan'}</span>
+                {connected && (
+                  <>
+                    <span className="text-white/35">·</span>
+                    <CallTimer startedAt={callStartedAt} running={connected} />
+                    <span className="text-white/35">·</span>
+                    <QualityBars quality={networkQuality} />
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
         </div>
 
         <ReconnectingOverlay
@@ -614,7 +628,7 @@ export function CallRoom() {
         />
       </div>
 
-      <div className="absolute left-3 top-3 z-30 flex flex-col items-center gap-2">
+      <div className="absolute bottom-[max(1rem,env(safe-area-inset-bottom))] left-1/2 z-30 flex max-w-[calc(100vw-0.75rem)] -translate-x-1/2 items-center gap-2">
         <CallControls
           micOn={micOn}
           camOn={camOn}
@@ -631,7 +645,7 @@ export function CallRoom() {
           canSwitchCamera={canSwitchCamera}
           disabled={!joined || showFailed || showEnded}
         />
-        <button type="button" onClick={togglePiP} aria-label={pipActive ? 'Keluar dari Picture-in-Picture' : 'Picture-in-Picture'} aria-pressed={pipActive} title="Picture-in-Picture" className={cn('flex size-9 items-center justify-center rounded-full bg-black/40 text-white/85 backdrop-blur transition hover:bg-black/60', pipActive && 'text-primary')}>
+        <button type="button" onClick={togglePiP} aria-label={pipActive ? 'Keluar dari Picture-in-Picture' : 'Picture-in-Picture'} aria-pressed={pipActive} title="Picture-in-Picture" className={cn('flex size-11 shrink-0 items-center justify-center rounded-full bg-black/55 text-white shadow-2xl shadow-black/40 ring-1 ring-white/10 backdrop-blur-2xl transition hover:bg-black/70 sm:size-12', pipActive && 'bg-white text-black hover:bg-white/90')}>
           <Minimize2 className="size-5" />
         </button>
       </div>
