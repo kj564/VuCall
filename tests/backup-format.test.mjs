@@ -21,6 +21,7 @@ import {
   isBackupFileName,
   mergeBackup,
   parseBackup,
+  readEncryptedBackupFile,
   restoreEncryptedBackup,
   serializeBackup,
 } from '../src/lib/backup.ts'
@@ -213,6 +214,29 @@ await checkRejects(restoreEncryptedBackup('pendek', new Uint8Array([1, 2, 3])), 
 await checkRejects(restoreEncryptedBackup('passphrase-cukup-panjang', new Uint8Array(0)), /envelope kosong/)
 await checkRejects(
   restoreEncryptedBackup('passphrase-cukup-panjang', new Uint8Array(MAX_ENCRYPTED_BACKUP_BYTES + 1)),
+  /melebihi batas/,
+)
+
+// --- local file import validation (export/import without Drive) ---
+const fakeFile = (bytes) => ({
+  size: bytes.length,
+  arrayBuffer: async () => bytes.slice().buffer,
+})
+const envelope = new Uint8Array([0x56, 0x43, 0x42, 0x4b, 1, 2, 3, 4])
+check(() => assert.ok(envelope.length > 0))
+const readBack = await readEncryptedBackupFile(fakeFile(envelope))
+assertions++
+assert.deepEqual([...readBack], [...envelope])
+await checkRejects(readEncryptedBackupFile(fakeFile(new Uint8Array(0))), /file kosong/)
+await checkRejects(
+  readEncryptedBackupFile(fakeFile(serializeBackup(payload))),
+  /plaintext JSON/,
+)
+await checkRejects(
+  readEncryptedBackupFile({
+    size: MAX_ENCRYPTED_BACKUP_BYTES + 1,
+    arrayBuffer: async () => new ArrayBuffer(0),
+  }),
   /melebihi batas/,
 )
 
