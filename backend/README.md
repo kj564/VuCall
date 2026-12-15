@@ -2,7 +2,8 @@
 
 Backend ringan untuk VuCall (video call WebRTC 1:1). Frontend statis tetap di
 GitHub Pages; backend ini hanya mengurus **akun, kontak, kunci publik,
-pesan terenkripsi tersimpan, dan signaling**. Media audio/video mengalir
+pesan terenkripsi tersimpan, signaling, Web Push generik, dan metadata
+lampiran terenkripsi**. Media audio/video mengalir
 **peer-to-peer antar-browser** dan tidak pernah lewat Cloudflare.
 
 Tanpa dependency runtime: hanya WebCrypto + API Workers. `wrangler`,
@@ -25,9 +26,11 @@ Browser (GitHub Pages, statis)
 
 - **Worker** (`src/index.ts`) — API JSON + CORS, verifikasi token sesi,
   pintu masuk WebSocket.
-- **D1** (`migrations/0001_init.sql`, `0002_messenger_ux.sql`) — `users`
-  (termasuk `last_seen_at` untuk presence), `sessions`, `contacts`,
-  `messages`, `calls` (metadata riwayat panggilan 1:1). Kolom
+- **D1** (`migrations/0001_init.sql` s.d. `0004_attachments.sql`) — `users`
+  (termasuk `last_seen_at`, foto profil kecil terkompresi), `sessions`,
+  `contacts`, `messages`, `calls`, `conversation_settings` personal
+  (nickname/tema/emoji cepat), `push_subscriptions`, dan `attachments`
+  (metadata saja; ciphertext lampiran di R2). Kolom
   `messages.envelope` adalah ciphertext JSON dari client, disimpan apa
   adanya; server tidak bisa (dan tidak mencoba) membacanya.
 - **Durable Object `SignalingRoom`** (`src/signaling.ts`) — satu instance per
@@ -60,9 +63,22 @@ HTTP yang sesuai (400 validasi, 401 belum login, 404 tidak ditemukan,
 | POST | `/api/calls` | Bearer | `{calleeId, mode: "audio"\|"video"}` → `201 {call}` status `ringing` |
 | GET | `/api/calls` | Bearer | `{calls}` riwayat dua arah maks 100, tiap entri ada `peer` + `direction` |
 | PATCH | `/api/calls/:id` | Bearer | `{status}` — answered/declined/missed hanya callee dari ringing; ended kedua pihak dari ringing/answered |
+| PUT | `/api/me/profile` | Bearer | `{displayName?, avatarDataUrl?}` — avatar JPEG/PNG/WebP terdekode ≤96 KiB di D1; `null` menghapus |
+| GET | `/api/users/:id/avatar` | – | Foto profil publik pilihan user, ETag + cache immutable; UUID harus diketahui |
+| GET | `/api/conversation-settings` | Bearer | Pengaturan personal pemanggil per peer |
+| PUT | `/api/conversation-settings/:peerId` | Bearer | `{nickname, theme, quickEmoji}` — hanya terlihat pemilik |
+| GET | `/api/push/config` | Bearer | `{configured, publicKey}` — public key hanya bila VAPID lengkap |
+| POST | `/api/push/subscriptions` | Bearer | Simpan/upsert subscription Web Push perangkat |
+| DELETE | `/api/push/subscriptions` | Bearer | Hapus subscription milik pemanggil berdasarkan endpoint |
+| POST | `/api/push/test` | Bearer | Notifikasi uji generik; 503 bila VAPID belum dipasang |
+| GET | `/api/attachments/config` | Bearer | `{configured, maxBytes}` — false sampai binding R2 dipasang |
+| POST | `/api/attachments/init` | Bearer | `{recipientId, size}` → ID + uploadPath; ciphertext ≤25 MiB + tag GCM |
+| PUT | `/api/attachments/:id/upload` | Bearer | Body ciphertext mentah, hanya owner, ukuran persis deklarasi |
+| GET | `/api/attachments/:id` | Bearer | Stream ciphertext R2; hanya owner/recipient |
+| DELETE | `/api/attachments/:id` | Bearer | Hapus objek R2 + metadata; hanya owner |
 | GET | `/ws?room=<id>&token=<token>` | token query | Upgrade WebSocket signaling |
 
-`user` = `{id, email, displayName, identityPublicKey, lastSeenAt}` —
+`user` = `{id, email, displayName, identityPublicKey, lastSeenAt, avatarUpdatedAt}` —
 `lastSeenAt` epoch ms atau `null` bila belum pernah terlihat; hash password
 tidak pernah keluar dari server. `call` = `{id, callerId, calleeId, mode,
 status, createdAt, answeredAt, endedAt, direction, peer}`;
@@ -94,6 +110,14 @@ Server → client:
 { "kind": "pong" }
 { "kind": "error", "error": "<kode>" }  // pesan tidak valid, tidak di-relay
 ```
+
+Room inbox realtime: `inbox:<userId>` hanya boleh dimasuki pemiliknya dan
+bersifat receive-only (client hanya ping). Worker mendorong event metadata
+`{kind:"inbox", event:"message"|"read"|"call"|"call-status", peerId,
+messageId?, callId?, mode?, status?}` tanpa envelope/plaintext. Bila tidak
+ada socket inbox aktif, Worker mengirim Web Push generik (“Pesan baru” /
+“Panggilan masuk”) sebagai bangun-tidur; isi chat tidak pernah masuk payload
+push.
 
 Room khusus: `pair:<idA>:<idB>` untuk panggilan dan
 `chat:pair:<idA>:<idB>` untuk chat/typing — keduanya hanya bisa dimasuki
@@ -149,6 +173,13 @@ maks 256 KiB (SDP bisa besar); tipe tak dikenal ditolak dengan
 - **E2EE**: server menyimpan `identity_pubkey` dan envelope ciphertext apa
   adanya. Keamanan isi pesan/panggilan sepenuhnya bergantung pada kripto di
   client (fase frontend/E2EE); backend ini tidak memverifikasi envelope.
+- **Web Push**: payload hanya generik (`Pesan baru`/`Panggilan masuk`),
+  tanpa plaintext, nama pengirim, ID peer, atau ID pesan. Enkripsi
+  `aes128gcm` RFC 8291 + JWT VAPID ES256 diimplementasikan tanpa dependency.
+- **Lampiran besar**: client mengenkripsi file dengan kunci AES-GCM acak;
+  R2 hanya menyimpan ciphertext, D1 hanya metadata. Kunci + IV hanya ada di
+  dalam pesan E2EE, tidak pernah sampai server. Avatar kecil sengaja di D1
+  (≤96 KiB) agar tidak perlu bucket hanya untuk foto profil.
 
 ## Biaya (perkiraan)
 
@@ -199,13 +230,46 @@ npx wrangler d1 create vucall
 #   → salin database_id hasilnya ke wrangler.toml (ganti placeholder)
 #   → set ALLOWED_ORIGIN di wrangler.toml ke origin GitHub Pages
 npm run db:migrate:remote   # WAJIB sebelum deploy Worker baru:
-                            # query user memilih users.last_seen_at (0002)
+                            # 0002 last_seen_at, 0003 profil/push/settings,
+                            # 0004 metadata lampiran
 npm run deploy
 ```
 
-Tidak ada secret yang wajib: autentikasi memakai token acak yang di-hash,
-bukan kunci penandatangan. Bila kelak menambah secret, pakai
-`npx wrangler secret put <NAMA>` — jangan tulis di `wrangler.toml`.
+Deploy command Workers Builds produksi sudah menjalankan migration D1
+remote sebelum `wrangler deploy`, jadi urutan migration-dulu terjaga.
+
+### Provisioning Web Push (VAPID)
+
+```sh
+node ../scripts/generate-vapid.mjs   # dari folder backend/
+# Pasang VAPID_PUBLIC_KEY + VAPID_SUBJECT sebagai Worker vars.
+# Pasang VAPID_PRIVATE_KEY HANYA sebagai Worker secret:
+npx wrangler secret put VAPID_PRIVATE_KEY
+```
+
+Format: public key base64url titik P-256 tak terkompresi 65 byte, private
+key base64url skalar mentah 32 byte, subject `mailto:...` atau URL
+`https://...`. Private key jangan di-commit, jangan ditempel di chat/log.
+Tanpa konfigurasi lengkap endpoint push menjawab belum terkonfigurasi dan
+aplikasi tetap bekerja lewat inbox realtime/polling fallback. Push iPhone
+membutuhkan PWA terpasang di Home Screen (iOS 16.4+) dan izin dari gestur
+pengguna.
+
+### Provisioning lampiran R2
+
+1. Buat bucket R2 `vucall-attachments`.
+2. Uncomment blok `[[r2_buckets]]` di `wrangler.toml`
+   (`binding = "ATTACHMENTS"`, `bucket_name = "vucall-attachments"`).
+3. Deploy migration 0004 sebelum Worker baru.
+
+Tanpa binding, endpoint lampiran menjawab 503
+`attachment_storage_not_configured` dan client menampilkan pesan jujur;
+lampiran kecil ≤32 KB tetap inline di envelope E2EE.
+
+Secret satu-satunya yang direncanakan adalah `VAPID_PRIVATE_KEY` di atas;
+autentikasi memakai token acak yang di-hash, bukan kunci penandatangan.
+Secret selalu via `npx wrangler secret put <NAMA>` — jangan tulis di
+`wrangler.toml`.
 
 Setelah deploy, frontend diarahkan ke `https://vucall-backend.<subdomain>.workers.dev`
 (HTTPS untuk API, `wss://…/ws` untuk signaling).
