@@ -1,6 +1,6 @@
 'use client'
 
-import { create } from 'zustand'
+import * as React from 'react'
 import type { CallStatus, NetworkQuality } from './webrtc'
 import type { ChatMessage, ReactionEvent } from './signaling'
 
@@ -67,7 +67,16 @@ type VCState = {
   reset: () => void
 }
 
-export const useVCStore = create<VCState>((set) => ({
+let vcState: VCState
+const vcListeners = new Set<() => void>()
+function set(partial: Partial<VCState> | ((state: VCState) => Partial<VCState>)) {
+  const next = typeof partial === 'function' ? partial(vcState) : partial
+  if (next === vcState) return
+  vcState = { ...vcState, ...next }
+  for (const listener of vcListeners) listener()
+}
+
+vcState = {
   roomId: null,
   role: null,
   status: 'idle',
@@ -152,4 +161,19 @@ export const useVCStore = create<VCState>((set) => ({
       reactions: [],
       snapshotFlash: 0,
     }),
-}))
+}
+
+export function useVCStore(): VCState
+export function useVCStore<T>(selector: (state: VCState) => T): T
+export function useVCStore<T>(selector?: (state: VCState) => T): VCState | T {
+  const state = React.useSyncExternalStore(
+    (listener) => {
+      vcListeners.add(listener)
+      return () => vcListeners.delete(listener)
+    },
+    () => vcState,
+    () => vcState,
+  )
+  return selector ? selector(state) : state
+}
+useVCStore.getState = () => vcState
