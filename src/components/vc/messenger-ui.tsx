@@ -2,7 +2,7 @@
 
 import { cn } from '@/lib/utils'
 import { isOnline } from '@/lib/chat'
-import type { ApiUser } from '@/lib/api'
+import { avatarUrl, type ApiUser } from '@/lib/api'
 
 const GRADIENTS = [
   'from-[#0084ff] to-[#7b2ff7]',
@@ -33,13 +33,14 @@ export function Avatar({
   showPresence = true,
   className,
 }: {
-  user?: Pick<ApiUser, 'id' | 'displayName' | 'lastSeenAt'> | null
+  user?: Pick<ApiUser, 'id' | 'displayName' | 'lastSeenAt' | 'avatarUpdatedAt'> | null
   name?: string
   size?: 'xs' | 'sm' | 'md' | 'lg' | 'xl'
   showPresence?: boolean
   className?: string
 }) {
   const displayName = name || user?.displayName || 'VuCall'
+  const photo = user ? avatarUrl(user) : null
   const seed = user?.id || displayName
   const online = isOnline(user?.lastSeenAt)
   const sizes = {
@@ -66,7 +67,20 @@ export function Avatar({
         className,
       )}
     >
-      {initials(displayName)}
+      {photo ? (
+        // Foto profil publik kecil dari Worker; fallback inisial bila gagal.
+        <img
+          src={photo}
+          alt=""
+          className="absolute inset-0 size-full rounded-full object-cover"
+          loading="lazy"
+          onError={(event) => {
+            event.currentTarget.style.display = 'none'
+          }}
+        />
+      ) : (
+        initials(displayName)
+      )}
       {showPresence && online ? (
         <span
           className={cn(
@@ -103,7 +117,7 @@ export function IconButton({
       disabled={disabled}
       onClick={onClick}
       className={cn(
-        'flex size-10 shrink-0 items-center justify-center rounded-full text-[#2d88ff] transition hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0084ff] disabled:cursor-not-allowed disabled:opacity-35',
+        'vox-press flex size-10 shrink-0 items-center justify-center rounded-full text-[#2d88ff] hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0084ff] disabled:cursor-not-allowed disabled:opacity-35',
         className,
       )}
     >
@@ -114,12 +128,12 @@ export function IconButton({
 
 export function TypingDots() {
   return (
-    <span className="flex items-center gap-1" aria-label="Sedang mengetik">
+    <span className="flex items-center gap-1" role="status" aria-label="Sedang mengetik">
       {[0, 1, 2].map((index) => (
         <span
           key={index}
-          className="size-2 animate-bounce rounded-full bg-white/70"
-          style={{ animationDelay: `${index * 140}ms`, animationDuration: '900ms' }}
+          className="vox-typing-dot size-2 rounded-full bg-white/70"
+          style={{ animationDelay: `${index * 140}ms` }}
         />
       ))}
     </span>
