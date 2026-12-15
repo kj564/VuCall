@@ -1,12 +1,16 @@
 'use client'
 
-import { Suspense, useEffect } from 'react'
-import { useSearchParams } from 'next/navigation'
+import { Suspense, lazy, useEffect } from 'react'
+import { useSearchParamsState } from '@/lib/router'
 import { Lobby } from '@/components/vc/lobby'
-import { CallRoom } from '@/components/vc/call-room'
+// Call room + WebRTC adalah chunk lazy: pengguna yang hanya membuka
+// Chats tidak mengunduh mesin panggilan. Ini pagar bobot utama VuCall.
+const CallRoom = lazy(() =>
+  import('@/components/vc/call-room').then((module) => ({ default: module.CallRoom })),
+)
 
 function VCRouter() {
-  const sp = useSearchParams()
+  const sp = useSearchParamsState(true)
   const room = sp.get('room')
 
   // Reset scroll position when entering/leaving a call.
@@ -14,7 +18,13 @@ function VCRouter() {
     if (typeof window !== 'undefined') window.scrollTo({ top: 0 })
   }, [room])
 
-  if (room) return <CallRoom />
+  if (room) {
+    return (
+      <Suspense fallback={<LoadingFallback />}>
+        <CallRoom />
+      </Suspense>
+    )
+  }
   return <Lobby />
 }
 
