@@ -436,3 +436,69 @@ export async function restoreEncryptedBackup(
   }
   return parseBackup(plaintext)
 }
+
+// ---------------------------------------------------------------------------
+// Local file export / import (works without Google Drive configured)
+// ---------------------------------------------------------------------------
+
+function assertEncryptedEnvelope(bytes: Uint8Array): void {
+  if (!(bytes instanceof Uint8Array) || bytes.length === 0) {
+    fail('backup: envelope kosong/tidak valid')
+  }
+  if (bytes.length > MAX_ENCRYPTED_BACKUP_BYTES) {
+    fail(`backup: envelope ${bytes.length} byte melebihi batas ${MAX_ENCRYPTED_BACKUP_BYTES} byte`)
+  }
+  // Safety net: a serialized plaintext payload must never be treated as an
+  // encrypted backup file (export or import).
+  const head = new TextDecoder().decode(bytes.subarray(0, 10))
+  if (head.startsWith('{"version"')) {
+    fail('backup: file terlihat seperti plaintext JSON, bukan backup terenkripsi')
+  }
+}
+
+/**
+ * Download an encrypted backup envelope as a `.vcbk` file. Only bytes from
+ * createEncryptedBackup() may be passed; plaintext-looking data is refused.
+ */
+export function downloadEncryptedBackupFile(
+  encryptedBytes: EncryptedBackupBytes,
+  filename: string = backupFileName(),
+): void {
+  assertEncryptedEnvelope(encryptedBytes)
+  if (!isBackupFileName(filename)) fail(`nama file backup tidak valid: ${filename}`)
+  const blob = new Blob([encryptedBytes as BlobPart], { type: 'application/octet-stream' })
+  const url = URL.createObjectURL(blob)
+  try {
+    const anchor = document.createElement('a')
+    anchor.href = url
+    anchor.download = filename
+    document.body.appendChild(anchor)
+    anchor.click()
+    anchor.remove()
+  } finally {
+    // Revoke after the click has been dispatched; the download keeps its
+    // own reference in every supported browser.
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+}
+
+/**
+ * Read and validate a user-picked backup file before decryption: size cap,
+ * non-empty, and not plaintext JSON. The `.vcbk` name is expected but a
+ * renamed file is still accepted — the envelope itself is authenticated by
+ * decryptBackup(), so the name is not a security boundary.
+ */
+export async function readEncryptedBackupFile(
+  file: Pick<File, 'size' | 'arrayBuffer'>,
+): Promise<EncryptedBackupBytes> {
+  if (!file || typeof file.size !== 'number' || file.size === 0) {
+    fail('backup: file kosong/tidak valid')
+  }
+  if (file.size > MAX_ENCRYPTED_BACKUP_BYTES) {
+    fail(`backup: file ${file.size} byte melebihi batas ${MAX_ENCRYPTED_BACKUP_BYTES} byte`)
+  }
+  const bytes = new Uint8Array(await file.arrayBuffer())
+  if (bytes.length !== file.size) fail('backup: file berubah saat dibaca, coba lagi')
+  assertEncryptedEnvelope(bytes)
+  return bytes as EncryptedBackupBytes
+}
