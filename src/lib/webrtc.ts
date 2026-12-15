@@ -38,6 +38,9 @@ async function getIceServers(): Promise<RTCIceServer[]> {
     method: 'GET',
     cache: 'no-store',
     headers: { Accept: 'application/json' },
+    // Jangan menggantung panggilan bila endpoint TURN lambat/mati:
+    // start() jatuh ke STUN-only setelah batas ini.
+    signal: AbortSignal.timeout(6000),
   })
 
   if (!response.ok) {
@@ -149,16 +152,11 @@ export class CallManager {
   private originalVideoTrack: MediaStreamTrack | null = null
   private sharing = false
   private screenStream: MediaStream | null = null
-  // Mirror pipeline — routes the camera video through a canvas that draws it
-  // horizontally flipped, so the SENT stream (not just the local preview) is
-  // mirrored. The receiver sees the mirrored feed.
-  private mirrorCanvas: HTMLCanvasElement | null = null
-  private mirrorVideo: HTMLVideoElement | null = null
-  private mirrorRaf = 0
-  private mirrorStream: MediaStream | null = null
-  private mirrorCleanup: (() => void) | null = null
-  private mirrored = false
-  private rawVideoTrack: MediaStreamTrack | null = null
+  private closed = false
+  // Semua sinyal masuk diproses berurutan: offer/answer/ICE yang datang
+  // bersamaan tidak boleh saling menyalip di RTCPeerConnection.
+  private signalChain: Promise<void> = Promise.resolve()
+  private reconnectWatchdog: ReturnType<typeof setTimeout> | null = null
 
   // Bound listeners for clean-up
   private onlineListener: (() => void) | null = null
@@ -182,6 +180,18 @@ export class CallManager {
     this.dataSaver = enabled
     this.lastPlanKey = ''
     void this.applyAdaptivePlan(this.currentQuality)
+    // Hemat data nyata: turunkan juga resolusi/fps yang ditangkap kamera
+    // (bukan hanya bitrate kirim), kecuali saat berbagi layar.
+    const track = this.sharing ? null : this.localStream?.getVideoTracks()[0]
+    if (track && track.readyState === 'live') {
+      void track
+        .applyConstraints({
+          width: { ideal: enabled ? 480 : 640 },
+          height: { ideal: enabled ? 270 : 360 },
+          frameRate: { ideal: enabled ? 15 : 24, max: enabled ? 20 : 30 },
+        })
+        .catch(() => {})
+    }
   }
 
   getDataSaver() {
@@ -201,12 +211,12 @@ export class CallManager {
     try {
       iceServers = await getIceServers()
     } catch (error) {
-      const message = error instanceof Error ? error.message : 'Unable to load ICE configuration'
-      console.error('[vc] failed to load ICE configuration:', message)
-      this.handlers.onError?.(message)
-      this.setStatus('failed', 'ice-config-failed')
-      throw error
+      // Endpoint TURN mati tidak boleh membatalkan panggilan yang mungkin
+      // tetap berhasil direct/STUN; status jujur lewat log + kualitas.
+      console.warn('[vc] ICE config gagal dimuat, memakai STUN-only:', error)
+      iceServers = STUN_FALLBACK_SERVERS
     }
+    if (this.closed) return null
 
     const acq = prebuilt ?? (await acquireLocalMedia(this.mediaFacing))
     this.usingSynthetic = acq.synthetic
@@ -215,8 +225,20 @@ export class CallManager {
     }
     const stream = acq.stream
     this.localStream = stream
-    this.micEnabled = true
-    this.camEnabled = stream.getVideoTracks().length > 0
+    // Sinkron dari track nyata: pilihan mute/kamera di pre-join (termasuk
+    // mode audio) tidak boleh dibalik diam-diam saat manager dibuat.
+    this.micEnabled = stream.getAudioTracks()[0]?.enabled ?? false
+    this.camEnabled = stream.getVideoTracks()[0]?.enabled ?? false
+    for (const track of stream.getTracks()) {
+      track.addEventListener('ended', () => {
+        if (this.closed) return
+        this.handlers.onError?.(
+          track.kind === 'audio'
+            ? 'Mikrofon terputus. Periksa perangkat audio kamu.'
+            : 'Kamera terputus. Periksa perangkat video kamu.',
+        )
+      })
+    }
 
     this.buildPeerConnection(stream, iceServers)
     this.attachNetworkListeners()
@@ -296,7 +318,9 @@ export class CallManager {
       // browsers create offers at once, a public signaling broker can deliver
       // a glare sequence that leaves both sides stuck in "connecting".
       // The polite peer waits for the offer and answers it in handleSignal().
+      const renegotiation = pc.signalingState === 'stable' && Boolean(pc.remoteDescription)
       if (
+        !renegotiation &&
         rustNegotiationAction(this.polite, pc.signalingState, 'negotiation-needed') !== 'offer'
       ) {
         return
@@ -328,7 +352,7 @@ export class CallManager {
       if (state === 'failed') {
         console.error('[vc] ICE failed. Check TURN configuration; STUN-only may fail across restrictive networks.')
       }
-      this.emitQuality(state)
+      if (state === 'failed' || state === 'closed') this.handlers.onQuality?.(0)
       if (state === 'connected' || state === 'completed') {
         this.clearReconnect()
         this.reconnectAttempts = 0
@@ -431,30 +455,50 @@ export class CallManager {
     console.log('[vc] draining', this.pendingSignals.length, 'pending signals')
     const queue = this.pendingSignals
     this.pendingSignals = []
-    for (const m of queue) {
-      void this.handleSignal(m)
-    }
+    for (const m of queue) void this.handleSignal(m)
   }
 
   /** Called when the remote peer leaves (ends call / closes tab). */
   onPeerLeft() {
     this.peerPresent = false
+    this.clearReconnect()
     this.handlers.onRemoteStream?.(null)
     this.setStatus('ended', 'peer-left')
   }
 
-  /** Dispatch an incoming signaling message (offer / answer / ice / renegotiate). */
-  async handleSignal(msg: { type: string; data: unknown }) {
+  /** Dispatch an incoming signaling message (offer / answer / ice / renegotiate).
+   *  Serialized: concurrent offer+ICE+answer must never interleave inside
+   *  setRemoteDescription/addIceCandidate. */
+  handleSignal(msg: { type: string; data: unknown }): Promise<void> {
+    this.signalChain = this.signalChain
+      .then(() => this.handleSignalNow(msg))
+      .catch(() => {})
+    return this.signalChain
+  }
+
+  private async handleSignalNow(msg: { type: string; data: unknown }) {
+    if (this.closed) return
     const pc = this.pc
     if (!pc) {
       // Peer connection not built yet (e.g. still acquiring media). Buffer and
-      // replay after buildPeerConnection() — never drop the offer.
-      this.pendingSignals.push(msg)
+      // replay after buildPeerConnection() — never drop the offer. Bounded so
+      // a hostile/buggy peer cannot grow memory without limit.
+      if (this.pendingSignals.length < 200) this.pendingSignals.push(msg)
       return
     }
     try {
       if (msg.type === 'offer' || msg.type === 'answer') {
-        const desc = msg.data as RTCSessionDescriptionInit
+        const desc = msg.data as RTCSessionDescriptionInit | null
+        if (
+          !desc ||
+          desc.type !== msg.type ||
+          typeof desc.sdp !== 'string' ||
+          desc.sdp.length === 0 ||
+          desc.sdp.length > 262_144
+        ) {
+          console.warn('[vc] deskripsi sesi tidak valid, diabaikan')
+          return
+        }
         if (msg.type === 'offer') {
           const action = rustNegotiationAction(this.polite, pc.signalingState, 'remote-offer')
           this.ignoreOffer = action === 'ignore' || (!this.polite && this.makingOffer)
@@ -463,11 +507,13 @@ export class CallManager {
             await pc.setLocalDescription({ type: 'rollback' })
           }
         } else {
+          // Answer duplikat/terlambat saat sudah stable bukan error fatal.
+          if (pc.signalingState !== 'have-local-offer') return
           this.ignoreOffer = false
         }
 
         await pc.setRemoteDescription(desc)
-        // Trickle ICE may arrive before the offer/answer over MQTT.
+        // Trickle ICE may arrive before the offer/answer over the socket.
         const queuedCandidates = this.pendingRemoteCandidates.splice(0)
         for (const candidate of queuedCandidates) {
           try {
@@ -482,9 +528,19 @@ export class CallManager {
           this.signaling.sendSignal('answer', pc.localDescription)
         }
       } else if (msg.type === 'ice') {
-        const candidate = msg.data as RTCIceCandidateInit
+        const candidate = msg.data as RTCIceCandidateInit | null
+        if (
+          !candidate ||
+          typeof candidate !== 'object' ||
+          (candidate.candidate !== undefined && typeof candidate.candidate !== 'string') ||
+          (typeof candidate.candidate === 'string' && candidate.candidate.length > 4096)
+        ) {
+          return
+        }
         if (!pc.remoteDescription) {
-          this.pendingRemoteCandidates.push(candidate)
+          if (this.pendingRemoteCandidates.length < 200) {
+            this.pendingRemoteCandidates.push(candidate)
+          }
           return
         }
         try {
@@ -577,39 +633,8 @@ export class CallManager {
   // Reconnection logic — the whole point of beating "connection lost".
   // -------------------------------------------------------------------------
 
-  /** Map the ICE connection state to a 0–4 quality score. */
-  private emitQuality(iceState: RTCIceConnectionState) {
-    let q: NetworkQuality
-    switch (iceState) {
-      case 'connected':
-      case 'completed':
-        q = 4
-        break
-      case 'checking':
-        q = 2
-        break
-      case 'new':
-        q = 1
-        break
-      case 'disconnected':
-        q = 1
-        break
-      case 'failed':
-      case 'closed':
-        q = 0
-        break
-      default:
-        q = 1
-    }
-    this.handlers.onQuality?.(q)
-  }
-
-  // -------------------------------------------------------------------------
-  // Reconnection logic — the whole point of beating "connection lost".
-  // -------------------------------------------------------------------------
-
   private scheduleReconnectCheck() {
-    if (this.disconnectedTimer) return
+    if (this.disconnectedTimer || this.closed) return
     if (this.status === 'connected') this.setStatus('reconnecting')
     this.disconnectedTimer = setTimeout(() => {
       this.disconnectedTimer = null
@@ -623,7 +648,7 @@ export class CallManager {
   }
 
   private async handleConnectionFailure(reason: string) {
-    if (this.reconnecting) return
+    if (this.reconnecting || this.closed) return
     // A temporary network outage should not permanently end an LDR call.
     // Keep retrying with a capped exponential backoff until the user ends the
     // call or the peer explicitly leaves. Cap the displayed attempt counter so
@@ -634,6 +659,10 @@ export class CallManager {
     this.setStatus('reconnecting', reason)
     const delay = rustReconnectDelayMs(this.reconnectAttempts)
     await new Promise((r) => setTimeout(r, delay))
+    if (this.closed) {
+      this.reconnecting = false
+      return
+    }
     try {
       await this.restartConnection(reason)
     } catch (err) {
@@ -641,6 +670,17 @@ export class CallManager {
     } finally {
       this.reconnecting = false
     }
+    // Watchdog: restart offer yang tidak pernah dijawab (peer hilang tanpa
+    // peer-left, socket sinyal putus) tidak boleh menggantung selamanya.
+    if (this.reconnectWatchdog) clearTimeout(this.reconnectWatchdog)
+    this.reconnectWatchdog = setTimeout(() => {
+      this.reconnectWatchdog = null
+      const pc = this.pc
+      if (!pc || this.closed || !this.peerPresent) return
+      if (pc.iceConnectionState !== 'connected' && pc.iceConnectionState !== 'completed') {
+        void this.handleConnectionFailure('restart-watchdog')
+      }
+    }, 12_000)
   }
 
   private async restartConnection(_reason: string) {
@@ -676,6 +716,10 @@ export class CallManager {
     if (this.disconnectedTimer) {
       clearTimeout(this.disconnectedTimer)
       this.disconnectedTimer = null
+    }
+    if (this.reconnectWatchdog) {
+      clearTimeout(this.reconnectWatchdog)
+      this.reconnectWatchdog = null
     }
   }
 
@@ -734,11 +778,8 @@ export class CallManager {
     const oldTrack = this.localStream.getVideoTracks()[0]
     if (!oldTrack) return false
 
-    // Stop the mirror canvas BEFORE switching — it references the old track.
-    const wasMirrored = this.mirrored
-    if (this.mirrored) {
-      await this.stopMirror()
-    }
+    // Keadaan kamera dari track nyata (UI men-toggle track langsung).
+    this.camEnabled = oldTrack.enabled
 
     const newFacing = this.mediaFacing === 'user' ? 'environment' : 'user'
     this.mediaFacing = newFacing
@@ -779,12 +820,6 @@ export class CallManager {
       // Ownership of the active track now belongs to localStream. Clear the
       // temporary reference so the catch cleanup never stops a live camera.
       candidateStream = null
-
-      // Re-enable mirror if it was on + we're on the front camera.
-      if (wasMirrored && this.mediaFacing === 'user') {
-        await this.startMirror()
-      }
-
       return true
     } catch (e) {
       // getUserMedia may succeed before replaceTrack fails. Stop that temporary
@@ -794,10 +829,6 @@ export class CallManager {
       console.error('[webrtc] switchCamera failed:', e)
       // Revert the facing on failure.
       this.mediaFacing = this.mediaFacing === 'user' ? 'environment' : 'user'
-      // Re-enable mirror if it was on.
-      if (wasMirrored && this.mediaFacing === 'user') {
-        await this.startMirror()
-      }
       return false
     }
   }
@@ -809,16 +840,15 @@ export class CallManager {
   getFacing() {
     return this.mediaFacing
   }
-  /** The current local MediaStream (raw, or the mirror-canvas stream when mirrored). */
+  /** The current local MediaStream. */
   getLocalStream() {
     return this.localStream
   }
 
   /**
-   * Mirror the SENT video stream by routing the camera through a canvas that
-   * draws it horizontally flipped. Both the local preview AND the peer's
-   * received stream are mirrored (not just a CSS flip on the preview).
-   * No-op for the back camera or while screen-sharing.
+   * Mirror hanya pratinjau lokal (CSS di VideoTile). Pipeline canvas untuk
+   * stream terkirim dihapus: frame hitam di sebagian browser mobile,
+   * boros baterai, dan peer tidak perlu melihat mirror.
    */
   async setMirrored(enabled: boolean) {
     if (enabled && this.mediaFacing !== 'user') return // back camera: never mirror
@@ -830,181 +860,6 @@ export class CallManager {
     // VideoTile applies a CSS mirror, which does not affect the sent track.
     // Intentionally do not start/stop the canvas mirror pipeline here.
     void enabled
-  }
-
-  private async startMirror() {
-    if (!this.localStream || this.mirrored) return
-    const rawTrack = this.localStream.getVideoTracks()[0]
-    if (!rawTrack) return
-
-    const video = document.createElement('video')
-    video.srcObject = new MediaStream([rawTrack])
-    video.muted = true
-    video.playsInline = true
-    video.autoplay = true
-    video.style.cssText =
-      'position:fixed;left:-9999px;top:-9999px;width:2px;height:2px;opacity:0;pointer-events:none'
-    document.body.appendChild(video)
-
-    try {
-      await video.play()
-    } catch {
-      // If the hidden source video cannot play, keep the raw camera track.
-      // Replacing it with an unpainted canvas would show a black screen.
-      video.srcObject = null
-      video.remove()
-      return
-    }
-
-    // Wait briefly for the first decoded camera frame before replacing the
-    // outgoing track. This prevents peers from receiving a blank canvas while
-    // mobile browsers are still initializing the camera.
-    if (!video.videoWidth || !video.videoHeight) {
-      await new Promise<void>((resolve) => {
-        const finish = () => {
-          window.clearTimeout(timeout)
-          video.removeEventListener('loadeddata', finish)
-          resolve()
-        }
-        const timeout = window.setTimeout(finish, 1200)
-        video.addEventListener('loadeddata', finish, { once: true })
-      })
-    }
-    if (!video.videoWidth || !video.videoHeight) {
-      video.srcObject = null
-      video.remove()
-      return
-    }
-
-    // Keep the source aspect ratio while bounding the canvas to 640×360.
-    // A fixed 16:9 canvas stretched 4:3 and portrait camera feeds.
-    const scale = Math.min(
-      640 / video.videoWidth,
-      360 / video.videoHeight,
-      1,
-    )
-    const canvas = document.createElement('canvas')
-    canvas.width = Math.max(1, Math.round(video.videoWidth * scale))
-    canvas.height = Math.max(1, Math.round(video.videoHeight * scale))
-    canvas.style.cssText =
-      'position:fixed;left:-9999px;top:-9999px;width:2px;height:2px;opacity:0;pointer-events:none'
-    document.body.appendChild(canvas)
-
-    const ctx = canvas.getContext('2d')
-    if (!ctx) {
-      video.srcObject = null
-      video.remove()
-      canvas.remove()
-      return
-    }
-
-    // Draw the first frame before creating/sending the captured stream so the
-    // remote peer never starts on an intentionally blank canvas.
-    const drawFrame = () => {
-      ctx.save()
-      ctx.translate(canvas.width, 0)
-      ctx.scale(-1, 1)
-      ctx.drawImage(video, 0, 0, canvas.width, canvas.height)
-      ctx.restore()
-    }
-    drawFrame()
-
-    // Draw at most 24 fps rather than repainting on every display refresh.
-    let lastDrawAt = 0
-    const draw = (now = 0) => {
-      if (now - lastDrawAt >= 1000 / 24 && video.videoWidth && video.videoHeight) {
-        drawFrame()
-        lastDrawAt = now
-      }
-      this.mirrorRaf = requestAnimationFrame(draw)
-    }
-    draw()
-
-    const mirrorStream = canvas.captureStream(24)
-    const mirrorTrack = mirrorStream.getVideoTracks()[0]
-    if (!mirrorTrack) {
-      cancelAnimationFrame(this.mirrorRaf)
-      video.srcObject = null
-      video.remove()
-      canvas.remove()
-      mirrorStream.getTracks().forEach((track) => track.stop())
-      return
-    }
-
-    const sender = this.senders.find((s) => s.track?.kind === 'video')
-    if (!sender) {
-      cancelAnimationFrame(this.mirrorRaf)
-      video.srcObject = null
-      video.remove()
-      canvas.remove()
-      mirrorStream.getTracks().forEach((track) => track.stop())
-      return
-    }
-
-    try {
-      await sender.replaceTrack(mirrorTrack)
-    } catch (error) {
-      console.error('[vc] unable to enable mirrored video:', error)
-      cancelAnimationFrame(this.mirrorRaf)
-      video.srcObject = null
-      video.remove()
-      canvas.remove()
-      mirrorStream.getTracks().forEach((track) => track.stop())
-      return
-    }
-
-    this.rawVideoTrack = rawTrack
-    this.mirrorVideo = video
-    this.mirrorCanvas = canvas
-    this.mirrorStream = mirrorStream
-    this.mirrorCleanup = () => {
-      cancelAnimationFrame(this.mirrorRaf)
-      this.mirrorRaf = 0
-      mirrorStream.getTracks().forEach((track) => track.stop())
-      video.pause()
-      video.srcObject = null
-      video.remove()
-      canvas.remove()
-    }
-    this.mirrored = true
-  }
-
-  private async stopMirror() {
-    if (!this.mirrored) return
-    // Capture the stream up-front — close() may null this.localStream while we
-    // await replaceTrack below, which previously caused a null-deref.
-    const ls = this.localStream
-    if (!ls) {
-      this.mirrored = false
-      return
-    }
-    const sender = this.senders.find((s) => s.track?.kind === 'video')
-    if (this.rawVideoTrack && sender) {
-      try {
-        await sender.replaceTrack(this.rawVideoTrack)
-      } catch {
-        /* ignore */
-      }
-    }
-    if (!this.localStream) {
-      // Torn down during the await — just clean up the canvas.
-      this.mirrorCleanup?.()
-      this.mirrorCleanup = null
-      this.mirrored = false
-      this.rawVideoTrack = null
-      return
-    }
-    const restored = new MediaStream()
-    for (const t of ls.getAudioTracks()) restored.addTrack(t)
-    if (this.rawVideoTrack) restored.addTrack(this.rawVideoTrack)
-    this.localStream = restored
-    this.mirrorCleanup?.()
-    this.mirrorCleanup = null
-    this.mirrorVideo = null
-    this.mirrorCanvas = null
-    this.mirrorStream = null
-    this.rawVideoTrack = null
-    this.mirrored = false
   }
 
   /** Whether the user is currently sharing their screen instead of the camera. */
@@ -1021,12 +876,10 @@ export class CallManager {
     if (this.sharing) {
       return this.stopScreenShare()
     }
-    // Stop the mirror canvas first so screen-share swaps from the RAW camera
-    // track (the call-room re-applies mirror after sharing stops if needed).
-    if (this.mirrored) await this.stopMirror()
     if (!this.localStream) return false
     const cameraTrack = this.localStream.getVideoTracks()[0]
     if (!cameraTrack) return false
+    this.camEnabled = cameraTrack.enabled
     try {
       const display = await navigator.mediaDevices.getDisplayMedia({
         video: { frameRate: { ideal: 15 } },
@@ -1099,27 +952,29 @@ export class CallManager {
     this.handlers.onStatus?.(status, detail)
   }
 
-  /** End the call and release all resources. */
+  /** End the call and release all resources. Synchronous and idempotent:
+   *  every track (camera held aside during screen-share included) stops now,
+   *  not after an await that a nulled localStream could short-circuit. */
   close() {
+    if (this.closed) return
+    this.closed = true
     this.clearReconnect()
     this.stopQualityMonitor()
-    // Stop the mirror canvas + any active screen-share so all extra tracks are released.
-    if (this.mirrored) {
-      void this.stopMirror()
-    }
-    if (this.sharing) {
-      void this.stopScreenShare()
-    }
+    this.sharing = false
     if (this.screenStream) {
       this.screenStream.getTracks().forEach((t) => t.stop())
       this.screenStream = null
     }
+    this.originalVideoTrack?.stop()
+    this.originalVideoTrack = null
     if (this.syntheticCleanup) {
       this.syntheticCleanup()
       this.syntheticCleanup = null
     }
     if (this.onlineListener) window.removeEventListener('online', this.onlineListener)
     if (this.offlineListener) window.removeEventListener('offline', this.offlineListener)
+    this.onlineListener = null
+    this.offlineListener = null
     if (this.localStream) {
       for (const t of this.localStream.getTracks()) t.stop()
       this.localStream = null
@@ -1139,6 +994,9 @@ export class CallManager {
     }
     this.senders = []
     this.peerPresent = false
+    this.pendingSignals = []
+    this.pendingCandidates = []
+    this.pendingRemoteCandidates = []
     this.setStatus('ended')
   }
 }
@@ -1149,12 +1007,14 @@ export type AcquiredMedia = {
   stream: MediaStream
   synthetic: boolean
   camEnabled: boolean
+  hasMic: boolean
+  hasCam: boolean
   cleanup: () => void
 }
 
 export async function acquireLocalMedia(
   facingMode: 'user' | 'environment' = 'user',
-  options: { dataSaver?: boolean } = {},
+  options: { dataSaver?: boolean; audioOnly?: boolean } = {},
 ): Promise<AcquiredMedia> {
   const audioConstraints = {
     echoCancellation: true,
@@ -1163,66 +1023,76 @@ export async function acquireLocalMedia(
     channelCount: { ideal: 1 },
     sampleRate: { ideal: 48000 },
   }
+  const videoConstraints = {
+    facingMode: { ideal: facingMode },
+    width: { ideal: options.dataSaver ? 480 : 640 },
+    height: { ideal: options.dataSaver ? 270 : 360 },
+    frameRate: { ideal: options.dataSaver ? 15 : 24, max: options.dataSaver ? 20 : 30 },
+  }
 
-  // Try video and audio SEPARATELY — if the user grants camera but denies mic
-  // (or mic is in-use), getUserMedia({video, audio}) fails entirely. By trying
-  // them separately, the camera works even without a mic.
   const combined = new MediaStream()
   const cleanups: Array<() => void> = []
-  let hasVideo = false
-  let hasAudio = false
-
-  // 1. Try video.
-  try {
-    const vs = await navigator.mediaDevices.getUserMedia({
-      video: {
-        facingMode: { ideal: facingMode },
-        width: { ideal: options.dataSaver ? 480 : 640 },
-        height: { ideal: options.dataSaver ? 270 : 360 },
-        frameRate: { ideal: options.dataSaver ? 15 : 24, max: options.dataSaver ? 20 : 30 },
-      },
-      audio: false,
-    })
-    for (const t of vs.getVideoTracks()) {
-      combined.addTrack(t)
-      hasVideo = true
-    }
-    cleanups.push(() => vs.getTracks().forEach((t) => t.stop()))
-  } catch {
-    // Camera denied/unavailable.
+  const absorb = (stream: MediaStream) => {
+    for (const track of stream.getTracks()) combined.addTrack(track)
+    cleanups.push(() => stream.getTracks().forEach((t) => t.stop()))
   }
 
-  // 2. Try audio (separately — won't fail just because camera did).
-  try {
-    const as = await navigator.mediaDevices.getUserMedia({
-      video: false,
-      audio: audioConstraints,
-    })
-    for (const t of as.getAudioTracks()) {
-      combined.addTrack(t)
-      hasAudio = true
+  if (options.audioOnly) {
+    // Panggilan suara tidak boleh menyalakan/meminta kamera sama sekali.
+    try {
+      absorb(
+        await navigator.mediaDevices.getUserMedia({ video: false, audio: audioConstraints }),
+      )
+    } catch {
+      /* mic ditolak/tidak ada: jatuh ke synthetic senyap di bawah */
     }
-    cleanups.push(() => as.getTracks().forEach((t) => t.stop()))
-  } catch {
-    // Mic denied/unavailable.
+  } else {
+    // Satu prompt gabungan dulu (pengalaman izin paling bersih). Bila gagal
+    // karena salah satu perangkat, coba terpisah agar kamera tetap jalan
+    // tanpa mic (atau sebaliknya).
+    try {
+      absorb(
+        await navigator.mediaDevices.getUserMedia({
+          video: videoConstraints,
+          audio: audioConstraints,
+        }),
+      )
+    } catch {
+      try {
+        absorb(await navigator.mediaDevices.getUserMedia({ video: videoConstraints, audio: false }))
+      } catch {
+        /* kamera ditolak/tidak ada */
+      }
+      try {
+        absorb(await navigator.mediaDevices.getUserMedia({ video: false, audio: audioConstraints }))
+      } catch {
+        /* mic ditolak/tidak ada */
+      }
+    }
   }
 
-  // 3. If we got at least video OR audio → return the real stream.
-  if (hasVideo || hasAudio) {
+  const hasCam = combined.getVideoTracks().length > 0
+  const hasMic = combined.getAudioTracks().length > 0
+  if (hasCam || hasMic) {
     return {
       stream: combined,
       synthetic: false,
-      camEnabled: hasVideo,
+      camEnabled: hasCam,
+      hasMic,
+      hasCam,
       cleanup: () => cleanups.forEach((fn) => fn()),
     }
   }
 
-  // 4. Nothing at all → synthetic fallback (video + silent audio).
-  const syn = createSyntheticStream()
+  // Tidak ada perangkat sama sekali: stream synthetic agar negosiasi tetap
+  // simetris. UI wajib menandainya (synthetic=true), bukan pura-pura kamera.
+  const syn = createSyntheticStream(options.audioOnly)
   return {
     stream: syn.stream,
     synthetic: true,
-    camEnabled: true,
+    camEnabled: !options.audioOnly,
+    hasMic: false,
+    hasCam: false,
     cleanup: syn.cleanup,
   }
 }
@@ -1240,14 +1110,14 @@ export async function acquireLocalMedia(
  * renegotiation. The AudioContext close is made idempotent + its promise is
  * caught so the "Cannot close a closed AudioContext" error can't happen.
  */
-export function createSyntheticStream(): {
+export function createSyntheticStream(audioOnly = false): {
   stream: MediaStream
   cleanup: () => void
 } {
   const stream = new MediaStream()
   const canvas = document.createElement('canvas')
-  canvas.width = 640
-  canvas.height = 360
+  canvas.width = 320
+  canvas.height = 180
   canvas.style.cssText =
     'position:fixed;left:-9999px;top:-9999px;width:1px;height:1px;opacity:0;pointer-events:none'
   document.body.appendChild(canvas)
@@ -1266,10 +1136,10 @@ export function createSyntheticStream(): {
       ctx.fillStyle = g
       ctx.fillRect(0, 0, canvas.width, canvas.height)
       ctx.fillStyle = 'rgba(255,255,255,0.9)'
-      ctx.font = 'bold 34px system-ui, sans-serif'
+      ctx.font = 'bold 20px system-ui, sans-serif'
       ctx.textAlign = 'center'
       ctx.fillText('VuCall', canvas.width / 2, canvas.height / 2 - 6)
-      ctx.font = '14px system-ui, sans-serif'
+      ctx.font = '11px system-ui, sans-serif'
       ctx.fillStyle = 'rgba(255,255,255,0.7)'
       ctx.fillText('No camera — synthetic preview', canvas.width / 2, canvas.height / 2 + 24)
       lastDrawAt = now
@@ -1277,13 +1147,17 @@ export function createSyntheticStream(): {
     raf = requestAnimationFrame(draw)
   }
   draw()
-  const cs = (
-    canvas as HTMLCanvasElement & {
-      captureStream?: (fps?: number) => MediaStream
+  if (!audioOnly) {
+    const cs = (
+      canvas as HTMLCanvasElement & {
+        captureStream?: (fps?: number) => MediaStream
+      }
+    ).captureStream?.(12)
+    if (cs) {
+      for (const tr of cs.getVideoTracks()) stream.addTrack(tr)
     }
-  ).captureStream?.(30)
-  if (cs) {
-    for (const tr of cs.getVideoTracks()) stream.addTrack(tr)
+  } else {
+    cancelAnimationFrame(raf)
   }
   // Silent audio track (so the synthetic stream has audio + video, symmetric
   // with a real camera stream — avoids m-line order mismatches).
