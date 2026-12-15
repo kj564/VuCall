@@ -2,8 +2,9 @@
 //
 // Password: PBKDF2-HMAC-SHA256, salt 16 byte acak per user, 100.000 iterasi.
 // Trade-off: Workers Free plan membatasi CPU ~10 ms per request; PBKDF2
-// 100k iterasi di workerd umumnya ~20–50 ms CPU sehingga login/register
-// bisa kena limit CPU di free tier (lihat README). 100k adalah lantai
+// 100k iterasi umumnya puluhan ms. Pengukuran live 15 Des 2026 (2 register
+// + 4 login di free tier) semuanya berhasil tanpa error limit CPU,
+// wall 345–1.291 ms termasuk latensi jaringan (lihat README). 100k lantai
 // minimum yang masuk akal untuk PBKDF2-SHA256 (OWASP menyarankan 600k);
 // menurunkannya demi free tier melemahkan hash secara nyata, jadi angka ini
 // dipertahankan dan iterasi disimpan per-user agar bisa dinaikkan kelak.
