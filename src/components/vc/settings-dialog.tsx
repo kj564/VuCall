@@ -1,12 +1,16 @@
 'use client'
 
+import '@/app/lazy.css'
+
 import * as React from 'react'
 import { Bell, BellOff, Camera, CloudUpload, Download, Hash, LogOut, ShieldCheck, Trash2, X } from 'lucide-react'
 import { type ApiUser } from '@/lib/api'
 import { apiExtras } from '@/lib/api-extras'
 import {
   createEncryptedBackup,
+  downloadEncryptedBackupFile,
   mergeBackup,
+  readEncryptedBackupFile,
   restoreEncryptedBackup,
   type BackupPayload,
 } from '@/lib/backup'
@@ -18,11 +22,13 @@ import {
   uploadBackup,
 } from '@/lib/drive-backup'
 import {
+  canInstallPwa,
   disablePushNotifications,
   enablePushNotifications,
   isIos,
   isStandalonePwa,
   prepareAvatarDataUrl,
+  promptInstallPwa,
   pushState,
   type PushState,
 } from '@/lib/push'
@@ -60,6 +66,9 @@ export function SettingsDialog({
   onHistoryRestored: (history: ChatHistory) => void
 }) {
   const [passphrase, setPassphrase] = React.useState('')
+  const [passphraseConfirm, setPassphraseConfirm] = React.useState('')
+  const [installAvailable, setInstallAvailable] = React.useState(false)
+  const backupFileInputRef = React.useRef<HTMLInputElement>(null)
   const [busy, setBusy] = React.useState(false)
   const [notice, setNotice] = React.useState<string | null>(null)
   const [error, setError] = React.useState<string | null>(null)
@@ -70,6 +79,12 @@ export function SettingsDialog({
   const avatarInputRef = React.useRef<HTMLInputElement>(null)
 
   React.useEffect(() => setDisplayName(user.displayName), [user.displayName])
+  React.useEffect(() => {
+    const refresh = () => setInstallAvailable(canInstallPwa())
+    refresh()
+    window.addEventListener('vucall:install-available', refresh)
+    return () => window.removeEventListener('vucall:install-available', refresh)
+  }, [])
   React.useEffect(() => {
     let alive = true
     void pushState(token)
@@ -213,16 +228,71 @@ export function SettingsDialog({
     }
   }
 
+  const applyRestored = (restored: BackupPayload) => {
+    const merged = mergeBackup(payload(), restored)
+    const next: ChatHistory = {}
+    for (const conversation of merged.conversations) {
+      next[conversation.contactId] = conversation.messages.map((message) => ({
+        ...message,
+        kind: 'text' as const,
+        status: 'sent' as const,
+      }))
+    }
+    onHistoryRestored(next)
+  }
+
+  const exportBackupFile = async () => {
+    setBusy(true)
+    setError(null)
+    try {
+      if (passphrase !== passphraseConfirm) {
+        throw new Error('Konfirmasi passphrase tidak sama. Backup tidak dibuat.')
+      }
+      downloadEncryptedBackupFile(await createEncryptedBackup(passphrase, payload()))
+      setNotice('File backup terenkripsi (.vcbk) diunduh. Simpan passphrase-nya; tanpa itu file tidak bisa dibuka.')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Ekspor backup gagal.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const importBackupFile = async (file: File | undefined) => {
+    if (!file) return
+    setBusy(true)
+    setError(null)
+    try {
+      const encrypted = await readEncryptedBackupFile(file)
+      applyRestored(await restoreEncryptedBackup(passphrase, encrypted))
+      setNotice('Riwayat chat dipulihkan dari file backup terenkripsi.')
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Impor backup gagal.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   return (
-    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-0 backdrop-blur-sm sm:items-center sm:p-6" role="dialog" aria-modal="true" aria-label="Profil dan pengaturan">
-      <section className="vox-panel-in scrollbar-thin max-h-[92dvh] w-full max-w-lg overflow-y-auto rounded-t-[28px] bg-[#242526] p-5 text-white shadow-2xl sm:rounded-[28px]">
+    <div
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-0 backdrop-blur-sm sm:items-center sm:p-6"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Profil dan pengaturan"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose()
+      }}
+      onKeyDown={(event) => {
+        if (event.key === 'Escape') onClose()
+      }}
+    >
+      <section className="vox-panel-in scrollbar-thin max-h-[92dvh] w-full max-w-lg overflow-y-auto rounded-t-[28px] bg-[#242526] p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] text-white shadow-2xl sm:rounded-[28px]">
         <div className="flex items-center gap-3">
           <Avatar user={user} size="lg" />
           <div className="min-w-0 flex-1">
             <h2 className="truncate text-xl font-bold">{user.displayName}</h2>
             <p className="truncate text-sm text-white/55">{user.email}</p>
           </div>
-          <IconButton label="Tutup pengaturan" onClick={onClose} className="text-white">
+          <IconButton label="Tutup pengaturan" autoFocus onClick={onClose} className="text-white">
             <X className="size-6" aria-hidden="true" />
           </IconButton>
         </div>
@@ -251,16 +321,16 @@ export function SettingsDialog({
                 type="button"
                 disabled={profileBusy}
                 onClick={() => avatarInputRef.current?.click()}
-                className="vox-press flex h-10 items-center gap-2 rounded-full bg-[#0084ff] px-4 text-sm font-semibold disabled:opacity-40"
+                className="vox-press flex h-11 items-center gap-2 rounded-full bg-[#0084ff] px-4 text-sm font-semibold disabled:opacity-40"
               >
-                <Camera className="size-4" aria-hidden="true" /> Ganti foto
+                <Camera className="size-4" aria-hidden="true" /> {profileBusy ? 'Memproses…' : 'Ganti foto'}
               </button>
               {user.avatarUpdatedAt ? (
                 <button
                   type="button"
                   disabled={profileBusy}
                   onClick={() => void saveProfile({ avatarDataUrl: null })}
-                  className="vox-press flex h-10 items-center gap-2 rounded-full bg-[#3a3b3c] px-4 text-sm font-semibold disabled:opacity-40"
+                  className="vox-press flex h-11 items-center gap-2 rounded-full bg-[#3a3b3c] px-4 text-sm font-semibold disabled:opacity-40"
                 >
                   <Trash2 className="size-4" aria-hidden="true" /> Hapus
                 </button>
@@ -276,6 +346,7 @@ export function SettingsDialog({
           >
             <input
               value={displayName}
+              aria-label="Nama tampilan"
               onChange={(event) => setDisplayName(event.target.value)}
               maxLength={80}
               placeholder="Nama tampilan"
@@ -339,11 +410,22 @@ export function SettingsDialog({
                 Kirim uji
               </button>
             ) : null}
+            {installAvailable ? (
+              <button
+                type="button"
+                onClick={() => {
+                  void promptInstallPwa().then(() => setInstallAvailable(canInstallPwa()))
+                }}
+                className="vox-press h-11 rounded-full bg-[#3a3b3c] px-5 text-sm font-semibold"
+              >
+                Pasang aplikasi
+              </button>
+            ) : null}
           </div>
         </div>
 
-        {notice ? <p className="vox-banner-in mt-3 text-sm text-[#31a24c]">{notice}</p> : null}
-        {error ? <p className="vox-banner-in mt-3 text-sm text-[#ff8fa3]">{error}</p> : null}
+        {notice ? <p role="status" className="vox-banner-in mt-3 text-sm text-[#31a24c]">{notice}</p> : null}
+        {error ? <p role="alert" className="vox-banner-in mt-3 text-sm text-[#ff8fa3]">{error}</p> : null}
 
         <div className="mt-3 rounded-3xl bg-black/25 p-4">
           <p className="flex items-center gap-2 font-semibold">
@@ -354,10 +436,28 @@ export function SettingsDialog({
             luar aplikasi untuk memastikan tidak ada penyadapan kunci.
           </p>
           {ownFingerprint ? (
-            <p className="mt-3 break-all rounded-2xl bg-black/30 px-3 py-2 font-mono text-xs leading-5 text-white/75">
-              {ownFingerprint}
+            <>
+              <p className="mt-3 break-all rounded-2xl bg-black/30 px-3 py-2 font-mono text-xs leading-5 text-white/75">
+                {ownFingerprint}
+              </p>
+              <button
+                type="button"
+                onClick={() =>
+                  void navigator.clipboard
+                    ?.writeText(ownFingerprint)
+                    .then(() => setNotice('Sidik jari disalin.'))
+                    .catch(() => setError('Clipboard tidak tersedia di browser ini.'))
+                }
+                className="vox-press mt-2 min-h-11 rounded-full bg-[#3a3b3c] px-4 text-sm font-semibold hover:bg-[#4e4f50]"
+              >
+                Salin sidik jari saya
+              </button>
+            </>
+          ) : (
+            <p className="mt-2 text-sm text-white/50">
+              Buka kunci enkripsi untuk melihat sidik jari kuncimu.
             </p>
-          ) : null}
+          )}
         </div>
 
         <div className="mt-3 rounded-3xl bg-black/25 p-4">
@@ -368,11 +468,21 @@ export function SettingsDialog({
           </p>
           <input
             type="password"
+            aria-label="Passphrase backup"
             autoComplete="off"
             value={passphrase}
             onChange={(event) => setPassphrase(event.target.value)}
             placeholder="Passphrase backup (min. 8 karakter)"
             className="mt-3 h-11 w-full rounded-full bg-[#3a3b3c] px-4 text-sm text-white outline-none placeholder:text-white/45 focus:ring-2 focus:ring-[#0084ff]"
+          />
+          <input
+            type="password"
+            autoComplete="off"
+            value={passphraseConfirm}
+            onChange={(event) => setPassphraseConfirm(event.target.value)}
+            placeholder="Ulangi passphrase (untuk membuat backup)"
+            aria-label="Konfirmasi passphrase backup"
+            className="mt-2 h-11 w-full rounded-full bg-[#3a3b3c] px-4 text-sm text-white outline-none placeholder:text-white/45 focus:ring-2 focus:ring-[#0084ff]"
           />
           <div className="mt-2 grid grid-cols-2 gap-2">
             <button
@@ -392,11 +502,41 @@ export function SettingsDialog({
               <Download className="size-4" aria-hidden="true" /> Pulihkan
             </button>
           </div>
-          {!isDriveBackupConfigured() ? (
-            <p className="mt-2 text-xs text-white/40">Google Drive belum dikonfigurasi pada build ini.</p>
-          ) : null}
-          {notice ? <p className="mt-2 text-sm text-[#31a24c]">{notice}</p> : null}
-          {error ? <p className="mt-2 text-sm text-[#ff8fa3]">{error}</p> : null}
+          <div className="mt-2 grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              disabled={busy || passphrase.length < 8}
+              onClick={() => void exportBackupFile()}
+              className="flex h-11 items-center justify-center gap-2 rounded-full bg-[#3a3b3c] text-sm font-semibold disabled:opacity-40"
+            >
+              <Download className="size-4" aria-hidden="true" /> Ekspor file
+            </button>
+            <button
+              type="button"
+              disabled={busy || passphrase.length < 8}
+              onClick={() => backupFileInputRef.current?.click()}
+              className="flex h-11 items-center justify-center gap-2 rounded-full bg-[#3a3b3c] text-sm font-semibold disabled:opacity-40"
+            >
+              <CloudUpload className="size-4" aria-hidden="true" /> Impor file
+            </button>
+            <input
+              ref={backupFileInputRef}
+              type="file"
+              accept=".vcbk,application/octet-stream"
+              className="hidden"
+              aria-label="Pilih file backup terenkripsi"
+              onChange={(event) => {
+                void importBackupFile(event.target.files?.[0])
+                event.target.value = ''
+              }}
+            />
+          </div>
+          <p className="mt-2 text-xs leading-5 text-white/40">
+            File lokal selalu terenkripsi passphrase yang sama; tidak pernah plaintext.
+            {!isDriveBackupConfigured()
+              ? ' Google Drive belum aktif pada build ini (OAuth client ID belum dipasang), jadi tombol Drive di atas nonaktif.'
+              : ''}
+          </p>
         </div>
 
         <div className="mt-3 space-y-1">
