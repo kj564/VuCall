@@ -5,8 +5,19 @@ import { useSearchParamsState } from '@/lib/router'
 import { Lobby } from '@/components/vc/lobby'
 // Call room + WebRTC adalah chunk lazy: pengguna yang hanya membuka
 // Chats tidak mengunduh mesin panggilan. Ini pagar bobot utama VuCall.
+const Toaster = lazy(() =>
+  import('@/hooks/use-toast').then((module) => ({ default: module.Toaster })),
+)
 const CallRoom = lazy(() =>
   import('@/components/vc/call-room').then((module) => ({ default: module.CallRoom })),
+)
+// Registrasi SW/update PWA tidak dibutuhkan untuk paint Chats pertama;
+// chunk-nya dimuat sesudah shell tampil. Event install ditangkap di
+// bawah sejak awal agar tidak hilang sebelum chunk ini tiba.
+const PwaBootstrap = lazy(() =>
+  import('@/components/vc/pwa-bootstrap').then((module) => ({
+    default: module.PwaBootstrap,
+  })),
 )
 
 function VCRouter() {
@@ -18,14 +29,33 @@ function VCRouter() {
     if (typeof window !== 'undefined') window.scrollTo({ top: 0 })
   }, [room])
 
-  if (room) {
-    return (
-      <Suspense fallback={<LoadingFallback />}>
-        <CallRoom />
+  useEffect(() => {
+    const onInstallPrompt = (event: Event) => {
+      event.preventDefault()
+      ;(window as unknown as { __vucallInstallPrompt?: Event }).__vucallInstallPrompt = event
+      window.dispatchEvent(new Event('vucall:install-available'))
+    }
+    window.addEventListener('beforeinstallprompt', onInstallPrompt)
+    return () => window.removeEventListener('beforeinstallprompt', onInstallPrompt)
+  }, [])
+
+  return (
+    <>
+      <Suspense fallback={null}>
+        <PwaBootstrap />
       </Suspense>
-    )
-  }
-  return <Lobby />
+      {room ? (
+        <Suspense fallback={<LoadingFallback />}>
+          <CallRoom />
+        </Suspense>
+      ) : (
+        <Lobby />
+      )}
+      <Suspense fallback={null}>
+        <Toaster />
+      </Suspense>
+    </>
+  )
 }
 
 function LoadingFallback() {
