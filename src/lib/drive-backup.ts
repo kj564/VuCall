@@ -160,6 +160,12 @@ function loadGoogleIdentityServices(): Promise<void> {
 let tokenClient: GisTokenClient | null = null
 let cachedToken: { value: string; expiresAt: number } | null = null
 let pendingToken: Promise<string> | null = null
+// GIS memanggil callback yang didaftarkan saat initTokenClient (sekali).
+// Resolver permintaan yang sedang berjalan disimpan di sini dan diperbarui
+// tiap requestAccessToken — tanpa ini, refresh token kedua menggantung
+// selamanya karena callback menyelesaikan promise pertama yang sudah selesai.
+let pendingResolve: ((token: string) => void) | null = null
+let pendingReject: ((error: DriveBackupError) => void) | null = null
 
 async function requestAccessToken(prompt: '' | 'consent' = ''): Promise<string> {
   assertBrowser()
@@ -170,18 +176,24 @@ async function requestAccessToken(prompt: '' | 'consent' = ''): Promise<string> 
 
   if (pendingToken) return pendingToken
   pendingToken = new Promise<string>((resolve, reject) => {
+    pendingResolve = resolve
+    pendingReject = reject
     if (!tokenClient) {
       tokenClient = oauth2.initTokenClient({
         client_id: clientId,
         scope: DRIVE_APPDATA_SCOPE,
         callback: (response) => {
+          const settleResolve = pendingResolve
+          const settleReject = pendingReject
           pendingToken = null
+          pendingResolve = null
+          pendingReject = null
           if (response.access_token) {
             const ttlMs = Math.max(0, (response.expires_in ?? 3600) - 60) * 1000
             cachedToken = { value: response.access_token, expiresAt: Date.now() + ttlMs }
-            resolve(response.access_token)
+            settleResolve?.(response.access_token)
           } else {
-            reject(
+            settleReject?.(
               new DriveBackupError(
                 'Google menolak permintaan akses Drive' +
                   (response.error_description ? `: ${response.error_description}` : '.'),
@@ -191,14 +203,17 @@ async function requestAccessToken(prompt: '' | 'consent' = ''): Promise<string> 
           }
         },
         error_callback: (error) => {
+          const settleReject = pendingReject
           pendingToken = null
+          pendingResolve = null
+          pendingReject = null
           const hint =
             error.type === 'popup_closed'
               ? 'Jendela login Google ditutup sebelum selesai.'
               : error.type === 'popup_failed_to_open'
                 ? 'Jendela login Google diblokir browser — izinkan popup untuk situs ini, lalu coba lagi dari tombol backup.'
                 : 'Login Google gagal.'
-          reject(new DriveBackupError(hint, { reason: error.type }))
+          settleReject?.(new DriveBackupError(hint, { reason: error.type }))
         },
       })
     }
@@ -206,6 +221,8 @@ async function requestAccessToken(prompt: '' | 'consent' = ''): Promise<string> 
       tokenClient.requestAccessToken({ prompt })
     } catch (err) {
       pendingToken = null
+      pendingResolve = null
+      pendingReject = null
       reject(
         new DriveBackupError(
           `Gagal meminta akses Google Drive: ${err instanceof Error ? err.message : String(err)}`,
@@ -335,7 +352,10 @@ export async function listBackups(): Promise<DriveBackupFile[]> {
       files.push({
         id: file.id,
         name: file.name,
-        size: file.size !== undefined ? Number(file.size) : undefined,
+        size:
+          file.size !== undefined && Number.isFinite(Number(file.size))
+            ? Number(file.size)
+            : undefined,
         modifiedTime: file.modifiedTime,
         createdTime: file.createdTime,
       })
@@ -400,7 +420,7 @@ export async function uploadBackup(
     `${JSON.stringify(metadata)}\r\n` +
     `--${boundary}\r\nContent-Type: application/octet-stream\r\n\r\n`
   const epilogue = `\r\n--${boundary}--`
-  const body = new Blob([preamble, encryptedBytes.slice().buffer as ArrayBuffer, epilogue], {
+  const body = new Blob([preamble, encryptedBytes as BlobPart, epilogue], {
     type: `multipart/related; boundary=${boundary}`,
   })
 
