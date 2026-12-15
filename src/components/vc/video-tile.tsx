@@ -36,6 +36,38 @@ export function VideoTile({
   'aria-label': ariaLabel,
 }: VideoTileProps) {
   const videoRef = React.useRef<HTMLVideoElement>(null)
+  // Track video bisa ada tapi mati (kamera dimatikan peer / mode audio):
+  // tampilkan placeholder di atas elemen video — elemennya tetap terpasang
+  // agar audio remote tidak hilang.
+  const [videoLive, setVideoLive] = React.useState(false)
+  React.useEffect(() => {
+    if (!stream) {
+      setVideoLive(false)
+      return
+    }
+    const check = () => {
+      const track = stream.getVideoTracks()[0]
+      setVideoLive(Boolean(track && track.readyState === 'live' && track.enabled && !track.muted))
+    }
+    check()
+    const tracks = stream.getVideoTracks()
+    for (const track of tracks) {
+      track.addEventListener('mute', check)
+      track.addEventListener('unmute', check)
+      track.addEventListener('ended', check)
+    }
+    // track.enabled lokal berubah tanpa event; periksa berkala hanya bila
+    // placeholder memang disediakan pemanggil.
+    const timer = placeholder ? window.setInterval(check, 700) : null
+    return () => {
+      for (const track of tracks) {
+        track.removeEventListener('mute', check)
+        track.removeEventListener('unmute', check)
+        track.removeEventListener('ended', check)
+      }
+      if (timer) window.clearInterval(timer)
+    }
+  }, [stream, placeholder])
 
   React.useEffect(() => {
     const el = videoRef.current
@@ -93,18 +125,22 @@ export function VideoTile({
   }
 
   return (
-    <video
-      ref={videoRef}
-      playsInline
-      autoPlay
-      muted={muted}
-      aria-label={ariaLabel}
-      className={cn(
-        'h-full w-full bg-black',
-        objectCover ? 'object-cover' : 'object-contain',
-        mirror && 'scale-x-[-1]',
-        className
-      )}
-    />
+    <div className={cn('relative h-full w-full overflow-hidden', className)}>
+      <video
+        ref={videoRef}
+        playsInline
+        autoPlay
+        muted={muted}
+        aria-label={ariaLabel}
+        className={cn(
+          'h-full w-full bg-black',
+          objectCover ? 'object-cover' : 'object-contain',
+          mirror && 'scale-x-[-1]',
+        )}
+      />
+      {placeholder && !videoLive ? (
+        <div className="absolute inset-0">{placeholder}</div>
+      ) : null}
+    </div>
   )
 }
