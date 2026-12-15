@@ -52,7 +52,7 @@ export function Toaster() {
     <div
       role="status"
       aria-live="polite"
-      className="animate-vucall-pop-in fixed bottom-5 left-1/2 z-[100] flex w-[calc(100%-2rem)] max-w-sm -translate-x-1/2 items-start gap-3 rounded-2xl bg-[#242526] px-4 py-3 text-white shadow-2xl ring-1 ring-white/10"
+      className="vox-toast-in fixed bottom-5 left-1/2 z-[100] flex w-[calc(100%-2rem)] max-w-sm items-start gap-3 rounded-2xl bg-[#242526] px-4 py-3 text-white shadow-2xl ring-1 ring-white/10"
     >
       <div className="min-w-0 flex-1">
         {item.title ? <p className="text-sm font-semibold leading-5">{item.title}</p> : null}
