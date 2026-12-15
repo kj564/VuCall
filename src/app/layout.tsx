@@ -1,7 +1,5 @@
 import type { Metadata, Viewport } from 'next'
 import './globals.css'
-import { LazyToaster } from '@/components/vc/lazy-toaster'
-import { PwaBootstrap } from '@/components/vc/pwa-bootstrap'
 
 const basePath = process.env.NEXT_PUBLIC_BASE_PATH || ''
 
@@ -10,8 +8,6 @@ export const metadata: Metadata = {
   description:
     'Chat terenkripsi dan video call 1:1 langsung dari browser. Pasang VuCall ke Home Screen untuk notifikasi pesan dan panggilan.',
   applicationName: 'VuCall',
-  keywords: ['VuCall', 'video call', 'WebRTC', 'panggilan video', 'chat terenkripsi'],
-  authors: [{ name: 'VuCall' }],
   manifest: `${basePath}/manifest.webmanifest`,
   icons: {
     icon: [
@@ -24,17 +20,6 @@ export const metadata: Metadata = {
     capable: true,
     title: 'VuCall',
     statusBarStyle: 'black-translucent',
-  },
-  openGraph: {
-    title: 'VuCall — Terhubung lewat video call',
-    description: 'Chat terenkripsi dan video call 1:1 langsung dari browser.',
-    siteName: 'VuCall',
-    type: 'website',
-  },
-  twitter: {
-    card: 'summary',
-    title: 'VuCall — Terhubung lewat video call',
-    description: 'Chat terenkripsi dan video call 1:1 langsung dari browser.',
   },
 }
 
@@ -51,9 +36,7 @@ export default function RootLayout({
   return (
     <html lang="id" className="dark">
       <body className="bg-background font-sans text-foreground antialiased">
-        <PwaBootstrap />
         {children}
-        <LazyToaster />
       </body>
     </html>
   )
