@@ -46,6 +46,15 @@ export type ReactionEvent = {
   ts: number
 }
 
+export type InboxEvent = {
+  event: string
+  peerId: string | null
+  messageId: string | null
+  callId: string | null
+  mode: 'audio' | 'video' | null
+  status: string | null
+}
+
 export type SignalingHandlers = {
   onConnect?: () => void
   onDisconnect?: () => void
@@ -56,10 +65,18 @@ export type SignalingHandlers = {
   /** E2EE chat ciphertext envelope (base64) from the peer. */
   onChat?: (envelopeB64: string, from: string) => void
   onRoomFull?: () => void
+  /** Event realtime inbox personal (metadata saja, tanpa plaintext). */
+  onInboxEvent?: (event: InboxEvent) => void
 }
 
 type WireMessage = {
   kind: string
+  event?: string
+  peerId?: string | null
+  messageId?: string | null
+  callId?: string | null
+  mode?: 'audio' | 'video' | null
+  status?: string | null
   from?: string
   type?: string
   data?: unknown
@@ -77,6 +94,7 @@ export class Signaling {
   private pingTimer: ReturnType<typeof setInterval> | null = null
   private closedByUs = false
   private reconnects = 0
+  private reconnectDelayProvider: ((attempt: number) => number) | null = null
 
   constructor(handlers: SignalingHandlers) {
     this.handlers = handlers
@@ -88,6 +106,11 @@ export class Signaling {
 
   get myPeerId() {
     return this.myId
+  }
+
+  /** Inti Rust/WASM memasok backoff reconnect dari chunk call. */
+  setReconnectDelayProvider(provider: (attempt: number) => number) {
+    this.reconnectDelayProvider = provider
   }
 
   connect() {
@@ -170,6 +193,16 @@ export class Signaling {
               this.handlers.onChat?.(msg.envelope, msg.from)
             }
             break
+          case 'inbox-event':
+            this.handlers.onInboxEvent?.({
+              event: msg.event || 'changed',
+              peerId: msg.peerId ?? null,
+              messageId: msg.messageId ?? null,
+              callId: msg.callId ?? null,
+              mode: msg.mode ?? null,
+              status: msg.status ?? null,
+            })
+            break
           case 'room-full':
             clearTimeout(timeout)
             this.handlers.onRoomFull?.()
@@ -204,7 +237,7 @@ export class Signaling {
         // DO replaces our previous socket and preserves the caller role.
         if (!this.closedByUs && this.room === room && this.reconnects < 5) {
           this.reconnects += 1
-          const delay = Math.min(1000 * 2 ** this.reconnects, 15000)
+          const delay = this.reconnectDelayProvider?.(this.reconnects) ?? Math.min(1000 * 2 ** this.reconnects, 15000)
           setTimeout(() => {
             if (!this.closedByUs && this.room === room) void this.joinRoom(room, true)
           }, delay)
