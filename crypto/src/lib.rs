@@ -30,6 +30,7 @@
 //! The raw C ABI exported to WASM lives in [`abi`].
 
 pub mod abi;
+pub mod core_logic;
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
