@@ -335,3 +335,129 @@ pub extern "C" fn vc_backup_decrypt(
 fn _unused(e: Error) -> i32 {
     fail(e)
 }
+
+// --- inti logika (motion/signaling/kualitas/pencarian) --------------------
+// Fungsi-fungsi ini murni dan murah; shell JS memanggilnya agar keputusan
+// protokol tidak diduplikasi di TypeScript. Semua memakai tipe skalar agar
+// ABI tetap sederhana tanpa wasm-bindgen.
+
+/// Nilai spring vox pada t_ms untuk preset 0..5; -1 bila preset tak dikenal.
+#[no_mangle]
+pub extern "C" fn vc_motion_spring(preset: u32, t_ms: u32) -> f64 {
+    crate::core_logic::spring_sampled(preset, t_ms as f64 / 1000.0).unwrap_or(-1.0)
+}
+
+/// Interpolate terjepit satu segmen (bentuk paling sering dipakai UI).
+#[no_mangle]
+pub extern "C" fn vc_motion_interpolate(
+    value: f64,
+    in_min: f64,
+    in_max: f64,
+    out_min: f64,
+    out_max: f64,
+) -> f64 {
+    crate::core_logic::interpolate(value, &[in_min, in_max], &[out_min, out_max])
+}
+
+/// Keputusan perfect-negotiation: 0 offer, 1 answer, 2 ignore,
+/// 3 rollback+answer, 4 wait. Lihat core_logic::negotiation_action.
+#[no_mangle]
+pub extern "C" fn vc_negotiation_action(polite: u32, signaling_state: u32, event: u32) -> u32 {
+    use crate::core_logic::NegotiationAction::*;
+    match crate::core_logic::negotiation_action(polite != 0, signaling_state, event) {
+        MakeOffer => 0,
+        Answer => 1,
+        IgnoreOffer => 2,
+        RollbackAndAnswer => 3,
+        Wait => 4,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn vc_reconnect_delay_ms(attempt: u32) -> u32 {
+    crate::core_logic::reconnect_delay_ms(attempt)
+}
+
+#[no_mangle]
+pub extern "C" fn vc_message_retry_delay_ms(attempt: u32) -> u32 {
+    crate::core_logic::message_retry_delay_ms(attempt)
+}
+
+/// Kualitas jaringan 0..4 dari RTT/jitter (ms) dan loss permille.
+#[no_mangle]
+pub extern "C" fn vc_network_quality(rtt_ms: u32, jitter_ms: u32, loss_permille: u32) -> u32 {
+    crate::core_logic::network_quality(
+        rtt_ms as f64 / 1000.0,
+        jitter_ms as f64 / 1000.0,
+        loss_permille as f64 / 1000.0,
+    )
+}
+
+/// Rencana bitrate adaptif dikemas: video_bps | audio_bps<<32 tidak muat
+/// u32, jadi empat getter terpisah dengan argumen sama.
+#[no_mangle]
+pub extern "C" fn vc_bitrate_video_bps(quality: u32, data_saver: u32, audio_only: u32) -> u32 {
+    crate::core_logic::bitrate_plan(quality, data_saver != 0, audio_only != 0).video_bps
+}
+
+#[no_mangle]
+pub extern "C" fn vc_bitrate_audio_bps(quality: u32, data_saver: u32, audio_only: u32) -> u32 {
+    crate::core_logic::bitrate_plan(quality, data_saver != 0, audio_only != 0).audio_bps
+}
+
+#[no_mangle]
+pub extern "C" fn vc_bitrate_max_framerate(quality: u32, data_saver: u32, audio_only: u32) -> u32 {
+    crate::core_logic::bitrate_plan(quality, data_saver != 0, audio_only != 0).max_framerate
+}
+
+#[no_mangle]
+pub extern "C" fn vc_bitrate_scale_down_by(quality: u32, data_saver: u32, audio_only: u32) -> u32 {
+    crate::core_logic::bitrate_plan(quality, data_saver != 0, audio_only != 0).scale_down_by
+}
+
+/// Skor preferensi codec dari string MIME UTF-8 (kecil = disukai).
+#[no_mangle]
+pub extern "C" fn vc_codec_preference_score(ptr: *const u8, len: u32) -> u32 {
+    // SAFETY: caller guarantees ptr/len valid; invalid UTF-8 -> 99.
+    let bytes = match unsafe { in_slice(ptr, len) } {
+        Ok(bytes) => bytes,
+        Err(_) => return 99,
+    };
+    match core::str::from_utf8(bytes) {
+        Ok(mime) => crate::core_logic::codec_preference_score(mime),
+        Err(_) => 99,
+    }
+}
+
+/// Skor pencarian lokal; text/query UTF-8, age_days untuk recency.
+#[no_mangle]
+pub extern "C" fn vc_search_score(
+    text_ptr: *const u8,
+    text_len: u32,
+    query_ptr: *const u8,
+    query_len: u32,
+    age_days: f64,
+) -> f64 {
+    // SAFETY: caller guarantees buffers valid; invalid UTF-8 -> 0.
+    let text = match unsafe { in_slice(text_ptr, text_len) } {
+        Ok(bytes) => match core::str::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(_) => return 0.0,
+        },
+        Err(_) => return 0.0,
+    };
+    let query = match unsafe { in_slice(query_ptr, query_len) } {
+        Ok(bytes) => match core::str::from_utf8(bytes) {
+            Ok(query) => query,
+            Err(_) => return 0.0,
+        },
+        Err(_) => return 0.0,
+    };
+    crate::core_logic::search_score(text, query, age_days)
+}
+
+/// Keputusan antrean pesan: 0 kirim, 1 tunggu, 2 buang, 3 duplikat.
+#[no_mangle]
+pub extern "C" fn vc_queue_decision(attempts: u32, already_sent: u32, online: u32) -> u32 {
+    crate::core_logic::queue_decision(attempts, already_sent != 0, online != 0)
+}
