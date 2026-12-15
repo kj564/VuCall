@@ -4,29 +4,42 @@ import * as React from 'react'
 import {
   ArrowLeft,
   Camera,
+  Download,
   FileText,
   ImagePlus,
   Lock,
   Mic,
   Phone,
   Plus,
+  Reply,
   SendHorizontal,
   ShieldCheck,
   Smile,
   Square,
-  ThumbsUp,
   Video,
   X,
 } from 'lucide-react'
-import type { ApiUser, CallMode } from '@/lib/api'
+import {
+  api,
+  type ApiUser,
+  type CallMode,
+  type ConversationSetting,
+} from '@/lib/api'
+import {
+  apiExtras,
+  downloadAttachmentCiphertext,
+  uploadAttachmentCiphertext,
+} from '@/lib/api-extras'
 import {
   MAX_ATTACHMENT_BYTES,
+  MAX_REMOTE_ATTACHMENT_BYTES,
   formatDayLabel,
   formatMessageTime,
   presenceLabel,
   type ChatPayload,
   type LocalMessage,
 } from '@/lib/chat'
+import { CONVERSATION_THEMES, QUICK_EMOJI_CHOICES, themeById } from '@/lib/themes'
 import { cn } from '@/lib/utils'
 import { Avatar, IconButton, TypingDots } from './messenger-ui'
 
@@ -35,13 +48,23 @@ const REACTIONS = ['❤️', '😂', '😮', '😢', '😡', '👍']
 
 export type ConversationThreadProps = {
   contact: ApiUser
+  displayName: string
+  setting: ConversationSetting | null
+  token: string
+  highlightMessageId?: string | null
   messages: LocalMessage[]
   typing: boolean
   canSend: boolean
-  contactFingerprint?: string | null
+  contactPublicKeyB64?: string | null
   onBack: () => void
   onCall: (mode: CallMode) => void
   onSend: (payload: ChatPayload) => Promise<void>
+  onRetry: (message: LocalMessage) => Promise<void>
+  onSettingChange: (setting: {
+    nickname: string | null
+    theme: string
+    quickEmoji: string
+  }) => Promise<ConversationSetting>
   onTyping: (typing: boolean) => void
 }
 
@@ -58,70 +81,196 @@ async function fileToDataUrl(file: Blob): Promise<string> {
   })
 }
 
-async function prepareAttachment(file: File): Promise<ChatPayload> {
-  let blob: Blob = file
-  let name = file.name || 'lampiran'
-  let mime = file.type || 'application/octet-stream'
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let binary = ''
+  for (const byte of bytes) binary += String.fromCharCode(byte)
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
 
-  if (file.type.startsWith('image/')) {
-    const bitmap = await createImageBitmap(file).catch(() => null)
-    if (bitmap) {
-      const maxSide = 720
-      const scale = Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height))
-      const canvas = document.createElement('canvas')
-      canvas.width = Math.max(1, Math.round(bitmap.width * scale))
-      canvas.height = Math.max(1, Math.round(bitmap.height * scale))
-      const context = canvas.getContext('2d')
-      if (context) {
-        context.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
-        for (const quality of [0.78, 0.62, 0.46, 0.32]) {
-          const candidate = await new Promise<Blob | null>((resolve) =>
-            canvas.toBlob(resolve, 'image/jpeg', quality),
-          )
-          if (candidate) {
-            blob = candidate
-            mime = 'image/jpeg'
-            name = name.replace(/\.[^.]+$/, '') + '.jpg'
-            if (candidate.size <= MAX_ATTACHMENT_BYTES) break
-          }
-        }
-      }
-      bitmap.close()
+function base64UrlToBytes(value: string): Uint8Array {
+  const normalized = value.replace(/-/g, '+').replace(/_/g, '/')
+  const binary = atob(normalized + '='.repeat((4 - (normalized.length % 4)) % 4))
+  return Uint8Array.from(binary, (char) => char.charCodeAt(0))
+}
+
+async function prepareImageBlob(file: File): Promise<{ blob: Blob; name: string; mime: string }> {
+  const bitmap = await createImageBitmap(file).catch(() => null)
+  if (!bitmap) return { blob: file, name: file.name || 'foto', mime: file.type || 'image/jpeg' }
+  try {
+    const maxSide = 1600
+    const scale = Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height))
+    const canvas = document.createElement('canvas')
+    canvas.width = Math.max(1, Math.round(bitmap.width * scale))
+    canvas.height = Math.max(1, Math.round(bitmap.height * scale))
+    const context = canvas.getContext('2d')
+    if (!context) return { blob: file, name: file.name || 'foto', mime: file.type || 'image/jpeg' }
+    context.drawImage(bitmap, 0, 0, canvas.width, canvas.height)
+    const blob = await new Promise<Blob | null>((resolve) =>
+      canvas.toBlob(resolve, 'image/jpeg', 0.82),
+    )
+    if (!blob) return { blob: file, name: file.name || 'foto', mime: file.type || 'image/jpeg' }
+    return {
+      blob,
+      name: (file.name || 'foto').replace(/\.[^.]+$/, '') + '.jpg',
+      mime: 'image/jpeg',
+    }
+  } finally {
+    bitmap.close()
+  }
+}
+
+/**
+ * Lampiran kecil tetap inline di envelope E2EE. Lampiran besar dienkripsi
+ * AES-GCM dengan kunci acak di client; ciphertext ke R2 lewat Worker,
+ * kunci+IV hanya hidup di payload pesan E2EE. Server tidak melihat plaintext
+ * maupun kunci.
+ */
+async function attachmentPayload(
+  blob: Blob,
+  name: string,
+  mime: string,
+  token: string,
+  recipientId: string,
+): Promise<ChatPayload> {
+  if (blob.size <= MAX_ATTACHMENT_BYTES) {
+    return {
+      v: 1,
+      type: 'attachment',
+      name,
+      mime,
+      size: blob.size,
+      dataUrl: await fileToDataUrl(blob),
     }
   }
-
-  if (blob.size > MAX_ATTACHMENT_BYTES) {
+  if (blob.size > MAX_REMOTE_ATTACHMENT_BYTES) {
     throw new Error(
-      `Lampiran terlalu besar untuk chat E2EE saat ini (maks ${Math.round(MAX_ATTACHMENT_BYTES / 1024)} KB setelah kompresi).`,
+      `Lampiran terlalu besar (maks ${Math.round(MAX_REMOTE_ATTACHMENT_BYTES / 1024 / 1024)} MB).`,
     )
   }
+  const config = await apiExtras.attachmentConfig(token).catch(() => ({ configured: false, maxBytes: 0 }))
+  if (!config.configured) {
+    throw new Error('Lampiran besar belum aktif: bucket R2 belum dipasang di server.')
+  }
+  const keyBytes = crypto.getRandomValues(new Uint8Array(32))
+  const iv = crypto.getRandomValues(new Uint8Array(12))
+  const key = await crypto.subtle.importKey('raw', keyBytes as BufferSource, 'AES-GCM', false, [
+    'encrypt',
+  ])
+  const ciphertext = await crypto.subtle.encrypt(
+    { name: 'AES-GCM', iv: iv as BufferSource },
+    key,
+    await blob.arrayBuffer(),
+  )
+  const { attachment } = await apiExtras.initAttachment(token, recipientId, ciphertext.byteLength)
+  await uploadAttachmentCiphertext(token, attachment.uploadPath, ciphertext)
   return {
     v: 1,
     type: 'attachment',
     name,
     mime,
     size: blob.size,
-    dataUrl: await fileToDataUrl(blob),
+    remote: {
+      id: attachment.id,
+      key: bytesToBase64Url(keyBytes),
+      iv: bytesToBase64Url(iv),
+      size: ciphertext.byteLength,
+    },
   }
+}
+
+async function prepareAttachment(
+  file: File,
+  token: string,
+  recipientId: string,
+): Promise<ChatPayload> {
+  if (file.type.startsWith('image/')) {
+    const prepared = await prepareImageBlob(file)
+    return attachmentPayload(prepared.blob, prepared.name, prepared.mime, token, recipientId)
+  }
+  return attachmentPayload(
+    file,
+    file.name || 'lampiran',
+    file.type || 'application/octet-stream',
+    token,
+    recipientId,
+  )
+}
+
+async function decryptRemoteAttachment(
+  message: LocalMessage,
+  token: string,
+): Promise<{ url: string; blob: Blob }> {
+  if (!message.attachmentRemoteId || !message.attachmentKey || !message.attachmentIv) {
+    throw new Error('Metadata lampiran tidak lengkap.')
+  }
+  const ciphertext = await downloadAttachmentCiphertext(token, message.attachmentRemoteId)
+  const key = await crypto.subtle.importKey(
+    'raw',
+    base64UrlToBytes(message.attachmentKey) as BufferSource,
+    'AES-GCM',
+    false,
+    ['decrypt'],
+  )
+  const plaintext = await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: base64UrlToBytes(message.attachmentIv) as BufferSource },
+    key,
+    ciphertext,
+  )
+  const blob = new Blob([plaintext], { type: message.attachmentMime || 'application/octet-stream' })
+  return { url: URL.createObjectURL(blob), blob }
 }
 
 export function ConversationThread({
   contact,
+  displayName,
+  setting,
+  token,
+  highlightMessageId,
   messages,
   typing,
   canSend,
-  contactFingerprint,
+  contactPublicKeyB64,
   onBack,
   onCall,
   onSend,
+  onRetry,
+  onSettingChange,
   onTyping,
 }: ConversationThreadProps) {
+  const theme = themeById(setting?.theme)
+  const quickEmoji = setting?.quickEmoji || '👍'
+  const [contactFingerprint, setContactFingerprint] = React.useState<string | null>(null)
+  React.useEffect(() => {
+    let alive = true
+    if (!contactPublicKeyB64) {
+      setContactFingerprint(null)
+      return
+    }
+    void import('@/lib/crypto')
+      .then(({ fingerprint, fromB64 }) => {
+        if (alive) setContactFingerprint(fingerprint(fromB64(contactPublicKeyB64)))
+      })
+      .catch(() => {
+        if (alive) setContactFingerprint(null)
+      })
+    return () => {
+      alive = false
+    }
+  }, [contactPublicKeyB64])
   const [draft, setDraft] = React.useState('')
   const [showEmoji, setShowEmoji] = React.useState(false)
   const [reactionFor, setReactionFor] = React.useState<string | null>(null)
   const [error, setError] = React.useState<string | null>(null)
   const [recording, setRecording] = React.useState(false)
   const [sending, setSending] = React.useState(false)
+  const [settingsOpen, setSettingsOpen] = React.useState(false)
+  const [nickname, setNickname] = React.useState(setting?.nickname ?? '')
+  const [themeId, setThemeId] = React.useState(setting?.theme ?? 'blue')
+  const [quickEmojiChoice, setQuickEmojiChoice] = React.useState(setting?.quickEmoji ?? '👍')
+  const [settingsBusy, setSettingsBusy] = React.useState(false)
+  const [replyTo, setReplyTo] = React.useState<LocalMessage | null>(null)
+  const [remoteUrls, setRemoteUrls] = React.useState<Record<string, string>>({})
+  const [remoteBusy, setRemoteBusy] = React.useState<Record<string, boolean>>({})
   const scrollRef = React.useRef<HTMLDivElement>(null)
   const textareaRef = React.useRef<HTMLTextAreaElement>(null)
   const fileRef = React.useRef<HTMLInputElement>(null)
@@ -131,6 +280,10 @@ export function ConversationThread({
   const recordChunksRef = React.useRef<Blob[]>([])
   const recordStreamRef = React.useRef<MediaStream | null>(null)
   const typingTimerRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
+  const swipeRef = React.useRef<{ id: string; startX: number; startY: number } | null>(null)
+  const longPressRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
+  const remoteUrlsRef = React.useRef<Record<string, string>>({})
+  remoteUrlsRef.current = remoteUrls
 
   const visibleMessages = React.useMemo(
     () => messages.filter((message) => message.kind !== 'reaction'),
@@ -166,7 +319,32 @@ export function ConversationThread({
     setShowEmoji(false)
     setReactionFor(null)
     setError(null)
+    setReplyTo(null)
+    setSettingsOpen(false)
   }, [contact.id])
+
+  React.useEffect(() => {
+    setNickname(setting?.nickname ?? '')
+    setThemeId(setting?.theme ?? 'blue')
+    setQuickEmojiChoice(setting?.quickEmoji ?? '👍')
+  }, [setting])
+
+  React.useEffect(() => {
+    if (!highlightMessageId) return
+    const timer = setTimeout(() => {
+      scrollRef.current
+        ?.querySelector(`[data-message-id="${CSS.escape(highlightMessageId)}"]`)
+        ?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    }, 120)
+    return () => clearTimeout(timer)
+  }, [highlightMessageId, visibleMessages.length])
+
+  React.useEffect(
+    () => () => {
+      for (const url of Object.values(remoteUrlsRef.current)) URL.revokeObjectURL(url)
+    },
+    [],
+  )
 
   React.useEffect(
     () => () => {
@@ -207,10 +385,19 @@ export function ConversationThread({
     setDraft('')
     setShowEmoji(false)
     if (textareaRef.current) textareaRef.current.style.height = 'auto'
+    const reply = replyTo
+    setReplyTo(null)
     try {
-      await sendPayload({ v: 1, type: 'text', text })
+      await sendPayload({
+        v: 1,
+        type: 'text',
+        text,
+        replyTo: reply
+          ? { id: reply.id, text: reply.text.slice(0, 280), from: reply.from }
+          : undefined,
+      })
     } catch {
-      setDraft(text)
+      // Bubble gagal dipertahankan di antrean; ketuk “Coba lagi” untuk retry.
     }
   }
 
@@ -218,7 +405,7 @@ export function ConversationThread({
     if (!file) return
     setError(null)
     try {
-      await sendPayload(await prepareAttachment(file))
+      await sendPayload(await prepareAttachment(file, token, contact.id))
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Lampiran gagal dikirim.')
     }
@@ -244,21 +431,14 @@ export function ConversationThread({
         const blob = new Blob(recordChunksRef.current, {
           type: recorder.mimeType || 'audio/webm',
         })
-        if (blob.size > MAX_ATTACHMENT_BYTES) {
-          setError('Pesan suara terlalu panjang. Rekam lebih singkat, ya.')
-          return
-        }
-        void fileToDataUrl(blob)
-          .then((dataUrl) =>
-            sendPayload({
-              v: 1,
-              type: 'attachment',
-              name: 'pesan-suara.webm',
-              mime: blob.type || 'audio/webm',
-              size: blob.size,
-              dataUrl,
-            }),
-          )
+        void attachmentPayload(
+          blob,
+          'pesan-suara.webm',
+          blob.type || 'audio/webm',
+          token,
+          contact.id,
+        )
+          .then((payload) => sendPayload(payload))
           .catch((err) =>
             setError(err instanceof Error ? err.message : 'Pesan suara gagal dikirim.'),
           )
@@ -267,14 +447,54 @@ export function ConversationThread({
       setRecording(true)
       window.setTimeout(() => {
         if (recorder.state === 'recording') recorder.stop()
-      }, 10_000)
+      }, 60_000)
     } catch {
       setError('Mikrofon tidak tersedia atau izin ditolak.')
     }
   }
 
+  const saveSettings = async () => {
+    setSettingsBusy(true)
+    setError(null)
+    try {
+      await onSettingChange({
+        nickname: nickname.trim() || null,
+        theme: themeId,
+        quickEmoji: quickEmojiChoice,
+      })
+      setSettingsOpen(false)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Pengaturan percakapan gagal disimpan.')
+    } finally {
+      setSettingsBusy(false)
+    }
+  }
+
+  const loadRemote = async (message: LocalMessage) => {
+    if (remoteUrls[message.id] || remoteBusy[message.id]) return
+    setRemoteBusy((previous) => ({ ...previous, [message.id]: true }))
+    setError(null)
+    try {
+      const { url } = await decryptRemoteAttachment(message, token)
+      setRemoteUrls((previous) => ({ ...previous, [message.id]: url }))
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Lampiran gagal dibuka.')
+    } finally {
+      setRemoteBusy((previous) => ({ ...previous, [message.id]: false }))
+    }
+  }
+
+  const startLongPress = (messageId: string) => {
+    if (longPressRef.current) clearTimeout(longPressRef.current)
+    longPressRef.current = setTimeout(() => setReactionFor(messageId), 450)
+  }
+  const cancelLongPress = () => {
+    if (longPressRef.current) clearTimeout(longPressRef.current)
+    longPressRef.current = null
+  }
+
   return (
-    <section aria-label={`Percakapan dengan ${contact.displayName}`} className="flex min-h-0 flex-1 flex-col bg-black">
+    <section aria-label={`Percakapan dengan ${displayName}`} className="vox-thread-in flex min-h-0 flex-1 flex-col bg-black">
       <header className="z-20 flex shrink-0 items-center gap-1 border-b border-white/[0.08] bg-black/95 px-2 py-2 backdrop-blur sm:px-3">
         <IconButton label="Kembali ke daftar chat" onClick={onBack} className="md:hidden">
           <ArrowLeft className="size-6" aria-hidden="true" />
@@ -282,22 +502,22 @@ export function ConversationThread({
         <button
           type="button"
           className="flex min-w-0 flex-1 items-center gap-2.5 rounded-2xl px-1.5 py-1 text-left transition hover:bg-white/[0.06] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0084ff]"
-          onClick={() => setReactionFor(null)}
+          onClick={() => setSettingsOpen(true)}
         >
           <Avatar user={contact} size="sm" />
           <span className="min-w-0">
             <span className="block truncate text-[15px] font-semibold leading-5 text-white">
-              {contact.displayName}
+              {displayName}
             </span>
             <span className="block truncate text-xs leading-4 text-white/50">
               {typing ? 'Sedang mengetik…' : presenceLabel(contact.lastSeenAt)}
             </span>
           </span>
         </button>
-        <IconButton label={`Panggilan suara dengan ${contact.displayName}`} onClick={() => onCall('audio')}>
+        <IconButton label={`Panggilan suara dengan ${displayName}`} onClick={() => onCall('audio')}>
           <Phone className="size-[22px] fill-current" aria-hidden="true" />
         </IconButton>
-        <IconButton label={`Video call dengan ${contact.displayName}`} onClick={() => onCall('video')}>
+        <IconButton label={`Video call dengan ${displayName}`} onClick={() => onCall('video')}>
           <Video className="size-7 fill-current" aria-hidden="true" />
         </IconButton>
       </header>
@@ -306,8 +526,8 @@ export function ConversationThread({
         <div className="mx-auto flex w-full max-w-3xl flex-col">
           <div className="pb-7 pt-2 text-center">
             <Avatar user={contact} size="xl" className="mx-auto" />
-            <h2 className="mt-3 text-xl font-bold text-white">{contact.displayName}</h2>
-            <p className="mt-0.5 text-sm text-white/50">{contact.email}</p>
+            <h2 className="mt-3 text-xl font-bold text-white">{displayName}</h2>
+            <p className="mt-0.5 text-sm text-white/50">{displayName !== contact.displayName ? `${contact.displayName} · ` : ''}{contact.email}</p>
             <p className="mx-auto mt-3 flex max-w-md items-start justify-center gap-1.5 text-xs leading-5 text-white/45">
               <Lock className="mt-0.5 size-3.5 shrink-0" aria-hidden="true" />
               <span>
@@ -325,7 +545,7 @@ export function ConversationThread({
             <div className="py-10 text-center">
               <p className="font-medium text-white">Mulai percakapan</p>
               <p className="mx-auto mt-1 max-w-xs text-sm leading-5 text-white/50">
-                Kirim pesan pertama ke {contact.displayName}. Chat ini terpisah dari panggilan dan
+                Kirim pesan pertama ke {displayName}. Chat ini terpisah dari panggilan dan
                 tetap tersimpan terenkripsi.
               </p>
             </div>
@@ -347,9 +567,13 @@ export function ConversationThread({
             const showDay = !previous || !sameDay(previous.ts, message.ts)
             const reactions = reactionsByTarget.get(message.id) ?? []
             const mine = message.from === 'me'
+            const animateIn =
+              Date.now() - message.ts < 15_000 || index >= visibleMessages.length - 2
+            const remoteUrl = remoteUrls[message.id]
+            const attachmentUrl = message.attachmentDataUrl || remoteUrl
 
             return (
-              <React.Fragment key={message.id}>
+              <React.Fragment key={message.clientKey || message.id}>
                 {showDay ? (
                   <div className="flex justify-center py-4">
                     <span className="rounded-full bg-[#242526] px-3 py-1 text-xs font-medium text-white/55">
@@ -358,11 +582,50 @@ export function ConversationThread({
                   </div>
                 ) : null}
                 <div
+                  data-message-id={message.id}
                   className={cn(
-                    'group relative flex items-end gap-2',
+                    'group relative flex touch-pan-y items-end gap-2',
                     mine ? 'justify-end' : 'justify-start',
                     startsGroup ? 'mt-3' : 'mt-0.5',
+                    animateIn && (mine ? 'vox-message-in' : 'vox-message-in-peer'),
+                    highlightMessageId === message.id && 'vox-highlight',
                   )}
+                  onTouchStart={(event) => {
+                    const touch = event.touches[0]
+                    swipeRef.current = { id: message.id, startX: touch.clientX, startY: touch.clientY }
+                  }}
+                  onTouchMove={(event) => {
+                    const swipe = swipeRef.current
+                    if (!swipe || swipe.id !== message.id) return
+                    const touch = event.touches[0]
+                    const dx = touch.clientX - swipe.startX
+                    const dy = Math.abs(touch.clientY - swipe.startY)
+                    if (dx > 8 && dy < 48) {
+                      event.currentTarget.style.transform = `translateX(${Math.min(dx, 72)}px)`
+                    }
+                  }}
+                  onTouchEnd={(event) => {
+                    const swipe = swipeRef.current
+                    const touch = event.changedTouches[0]
+                    event.currentTarget.style.transition = 'transform 180ms ease'
+                    event.currentTarget.style.transform = ''
+                    setTimeout(() => {
+                      event.currentTarget.style.transition = ''
+                    }, 190)
+                    if (swipe?.id === message.id && touch.clientX - swipe.startX > 56) {
+                      setReplyTo(message)
+                      textareaRef.current?.focus()
+                    }
+                    swipeRef.current = null
+                  }}
+                  onPointerDown={() => startLongPress(message.id)}
+                  onPointerUp={cancelLongPress}
+                  onPointerLeave={cancelLongPress}
+                  onPointerCancel={cancelLongPress}
+                  onContextMenu={(event) => {
+                    event.preventDefault()
+                    setReactionFor(message.id)
+                  }}
                 >
                   {!mine ? (
                     endsGroup ? (
@@ -374,29 +637,54 @@ export function ConversationThread({
 
                   <div className={cn('relative max-w-[78%] sm:max-w-[68%]', mine && 'order-2')}>
                     {message.kind === 'like' ? (
-                      <div className="flex size-14 items-center justify-center rounded-full bg-[#0084ff] text-white shadow-lg shadow-[#0084ff]/20">
-                        <ThumbsUp className="size-7 fill-current" aria-label="Suka" />
+                      <div
+                        className="vox-pop-in flex size-14 items-center justify-center rounded-full text-[30px] text-white shadow-lg"
+                        style={{ background: theme.bubble }}
+                        aria-label={`Emoji cepat ${message.emoji || '👍'}`}
+                      >
+                        {message.emoji || '👍'}
                       </div>
-                    ) : message.kind === 'attachment' && message.attachmentDataUrl ? (
+                    ) : message.kind === 'attachment' && (attachmentUrl || message.attachmentRemoteId) ? (
                       <div
                         className={cn(
                           'overflow-hidden rounded-[20px] bg-[#242526] text-white ring-1 ring-white/10',
                           mine ? 'rounded-br-md' : 'rounded-bl-md',
                         )}
                       >
-                        {message.attachmentMime?.startsWith('image/') ? (
+                        {!attachmentUrl ? (
+                          <button
+                            type="button"
+                            disabled={remoteBusy[message.id]}
+                            onClick={() => void loadRemote(message)}
+                            className="flex items-center gap-3 p-3.5 text-left hover:bg-white/[0.06] disabled:opacity-50"
+                          >
+                            <span className="flex size-10 items-center justify-center rounded-full bg-[#3a3b3c]">
+                              <Download className="size-5" aria-hidden="true" />
+                            </span>
+                            <span className="min-w-0">
+                              <span className="block max-w-52 truncate text-sm font-medium">
+                                {message.attachmentName || 'Lampiran terenkripsi'}
+                              </span>
+                              <span className="text-xs text-white/50">
+                                {remoteBusy[message.id]
+                                  ? 'Mengunduh & mendekripsi…'
+                                  : `${Math.max(1, Math.round((message.attachmentSize ?? 0) / 1024))} KB · ketuk untuk membuka`}
+                              </span>
+                            </span>
+                          </button>
+                        ) : message.attachmentMime?.startsWith('image/') ? (
                           <img
-                            src={message.attachmentDataUrl}
+                            src={attachmentUrl}
                             alt={message.attachmentName || 'Foto terkirim'}
                             className="max-h-80 w-full object-cover"
                           />
                         ) : message.attachmentMime?.startsWith('audio/') ? (
                           <div className="p-3">
-                            <audio controls src={message.attachmentDataUrl} className="w-56 max-w-full" />
+                            <audio controls src={attachmentUrl} className="w-56 max-w-full" />
                           </div>
                         ) : (
                           <a
-                            href={message.attachmentDataUrl}
+                            href={attachmentUrl}
                             download={message.attachmentName}
                             className="flex items-center gap-3 p-3.5 hover:bg-white/[0.06]"
                           >
@@ -413,16 +701,19 @@ export function ConversationThread({
                             </span>
                           </a>
                         )}
-                        {message.text && message.attachmentMime?.startsWith('image/') ? (
+                        {message.text &&
+                        message.text !== '📷 Foto' &&
+                        message.attachmentMime?.startsWith('image/') ? (
                           <p className="px-3 py-2 text-sm">{message.text}</p>
                         ) : null}
                       </div>
                     ) : (
                       <div
                         title={formatMessageTime(message.ts)}
+                        style={mine && message.status !== 'failed' ? { background: theme.bubble } : undefined}
                         className={cn(
                           'whitespace-pre-wrap break-words px-3.5 py-2 text-[15px] leading-[1.35] text-white',
-                          mine ? 'bg-[#0084ff]' : 'bg-[#3a3b3c]',
+                          !mine && 'bg-[#3a3b3c]',
                           startsGroup && endsGroup && 'rounded-[20px]',
                           startsGroup && !endsGroup && (mine ? 'rounded-[20px] rounded-br-md' : 'rounded-[20px] rounded-bl-md'),
                           !startsGroup && !endsGroup && (mine ? 'rounded-[20px] rounded-r-md' : 'rounded-[20px] rounded-l-md'),
@@ -430,6 +721,14 @@ export function ConversationThread({
                           message.status === 'failed' && 'bg-[#f02849]',
                         )}
                       >
+                        {message.replyToText ? (
+                          <span className="mb-1.5 block rounded-xl bg-black/25 px-2.5 py-1.5 text-[13px] leading-5 text-white/75">
+                            <span className="block font-semibold text-white/90">
+                              {message.replyToFrom === 'me' ? 'Kamu' : displayName}
+                            </span>
+                            <span className="line-clamp-2">{message.replyToText}</span>
+                          </span>
+                        ) : null}
                         {message.text}
                       </div>
                     )}
@@ -437,7 +736,7 @@ export function ConversationThread({
                     {reactions.length ? (
                       <div
                         className={cn(
-                          'absolute -bottom-3 flex rounded-full bg-[#242526] px-1.5 py-0.5 text-xs shadow ring-1 ring-white/10',
+                          'vox-reaction-badge absolute -bottom-3 flex rounded-full bg-[#242526] px-1.5 py-0.5 text-xs shadow ring-1 ring-white/10',
                           mine ? 'left-1' : 'right-1',
                         )}
                         aria-label={`Reaksi ${reactions.map((r) => r.emoji).join(' ')}`}
@@ -457,7 +756,19 @@ export function ConversationThread({
                       >
                         <span>{formatMessageTime(message.ts)}</span>
                         {mine && message.status === 'sending' ? <span>· Mengirim</span> : null}
-                        {mine && message.status === 'failed' ? <span className="text-[#f02849]">· Gagal</span> : null}
+                        {mine && message.status === 'failed' ? (
+                          <button
+                            type="button"
+                            className="font-semibold text-[#ff8fa3] underline-offset-2 hover:underline"
+                            onClick={() =>
+                              void onRetry(message).catch((err) =>
+                                setError(err instanceof Error ? err.message : 'Retry gagal.'),
+                              )
+                            }
+                          >
+                            · Gagal — coba lagi
+                          </button>
+                        ) : null}
                         {mine && message.id === lastOwnDeliveredId ? (
                           <Avatar user={contact} size="xs" showPresence={false} className="size-4 text-[7px]" />
                         ) : null}
@@ -467,7 +778,7 @@ export function ConversationThread({
                     {reactionFor === message.id ? (
                       <div
                         className={cn(
-                          'absolute -top-11 z-20 flex rounded-full bg-[#242526] p-1 shadow-2xl ring-1 ring-white/10',
+                          'vox-pop-in absolute -top-11 z-20 flex rounded-full bg-[#242526] p-1 shadow-2xl ring-1 ring-white/10',
                           mine ? 'right-0' : 'left-0',
                         )}
                         role="toolbar"
@@ -498,6 +809,21 @@ export function ConversationThread({
 
                   <button
                     type="button"
+                    aria-label="Balas pesan"
+                    title="Balas pesan"
+                    onClick={() => {
+                      setReplyTo(message)
+                      textareaRef.current?.focus()
+                    }}
+                    className={cn(
+                      'mb-1 flex size-8 shrink-0 items-center justify-center rounded-full text-white/45 opacity-0 transition hover:bg-white/10 hover:text-white focus:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0084ff] group-hover:opacity-100',
+                      mine && 'order-1',
+                    )}
+                  >
+                    <Reply className="size-5" aria-hidden="true" />
+                  </button>
+                  <button
+                    type="button"
                     aria-label="Beri reaksi"
                     title="Beri reaksi"
                     onClick={() => setReactionFor(reactionFor === message.id ? null : message.id)}
@@ -514,7 +840,7 @@ export function ConversationThread({
           })}
 
           {typing ? (
-            <div className="mt-3 flex items-end gap-2">
+            <div className="vox-message-in-peer mt-3 flex items-end gap-2">
               <Avatar user={contact} size="xs" showPresence={false} />
               <div className="rounded-[20px] rounded-bl-md bg-[#3a3b3c] px-3.5 py-3">
                 <TypingDots />
@@ -526,7 +852,7 @@ export function ConversationThread({
       </div>
 
       {error ? (
-        <div className="mx-3 mb-2 flex items-center gap-2 rounded-2xl bg-[#f02849]/15 px-3 py-2 text-sm text-[#ff8fa3] sm:mx-5">
+        <div className="vox-banner-in mx-3 mb-2 flex items-center gap-2 rounded-2xl bg-[#f02849]/15 px-3 py-2 text-sm text-[#ff8fa3] sm:mx-5">
           <span className="flex-1">{error}</span>
           <button type="button" aria-label="Tutup pesan error" onClick={() => setError(null)}>
             <X className="size-4" aria-hidden="true" />
@@ -535,7 +861,7 @@ export function ConversationThread({
       ) : null}
 
       {showEmoji ? (
-        <div className="mx-3 mb-2 flex flex-wrap gap-1 rounded-3xl bg-[#242526] p-2 ring-1 ring-white/10 sm:mx-5">
+        <div className="vox-pop-in mx-3 mb-2 flex flex-wrap gap-1 rounded-3xl bg-[#242526] p-2 ring-1 ring-white/10 sm:mx-5">
           {EMOJI.map((emoji) => (
             <button
               key={emoji}
@@ -552,6 +878,21 @@ export function ConversationThread({
               {emoji}
             </button>
           ))}
+        </div>
+      ) : null}
+
+      {replyTo ? (
+        <div className="vox-banner-in mx-3 mb-2 flex items-center gap-3 rounded-2xl bg-[#242526] px-3.5 py-2.5 ring-1 ring-white/10 sm:mx-5">
+          <Reply className="size-5 shrink-0" style={{ color: theme.accent }} aria-hidden="true" />
+          <span className="min-w-0 flex-1">
+            <span className="block text-xs font-semibold text-white/60">
+              Membalas {replyTo.from === 'me' ? 'pesanmu' : displayName}
+            </span>
+            <span className="block truncate text-sm text-white/85">{replyTo.text}</span>
+          </span>
+          <button type="button" aria-label="Batalkan balasan" onClick={() => setReplyTo(null)}>
+            <X className="size-5 text-white/60" aria-hidden="true" />
+          </button>
         </div>
       ) : null}
 
@@ -609,7 +950,7 @@ export function ConversationThread({
           </IconButton>
 
           <label className="flex min-h-10 min-w-0 flex-1 items-end rounded-[22px] bg-[#3a3b3c] pl-4 pr-1.5">
-            <span className="sr-only">Tulis pesan ke {contact.displayName}</span>
+            <span className="sr-only">Tulis pesan ke {displayName}</span>
             <textarea
               ref={textareaRef}
               rows={1}
@@ -636,7 +977,8 @@ export function ConversationThread({
               aria-pressed={showEmoji}
               disabled={!canSend}
               onClick={() => setShowEmoji((value) => !value)}
-              className="mb-0.5 flex size-9 shrink-0 items-center justify-center rounded-full text-[#2d88ff] transition hover:bg-white/10 disabled:opacity-35"
+              style={{ color: theme.accent }}
+              className="vox-press mb-0.5 flex size-9 shrink-0 items-center justify-center rounded-full transition hover:bg-white/10 disabled:opacity-35"
             >
               <Smile className="size-6" aria-hidden="true" />
             </button>
@@ -647,19 +989,22 @@ export function ConversationThread({
               type="submit"
               aria-label="Kirim pesan"
               disabled={!canSend || sending}
-              className="flex size-10 shrink-0 items-center justify-center rounded-full text-[#0084ff] transition hover:bg-white/10 disabled:opacity-35"
+              style={{ color: theme.accent }}
+              className="vox-press flex size-10 shrink-0 items-center justify-center rounded-full transition hover:bg-white/10 disabled:opacity-35"
             >
               <SendHorizontal className="size-6 fill-current" aria-hidden="true" />
             </button>
           ) : (
             <button
               type="button"
-              aria-label="Kirim suka"
+              aria-label={`Kirim emoji cepat ${quickEmoji}`}
               disabled={!canSend || sending}
-              onClick={() => void sendPayload({ v: 1, type: 'like' }).catch(() => {})}
-              className="flex size-10 shrink-0 items-center justify-center rounded-full text-[#0084ff] transition hover:bg-white/10 disabled:opacity-35"
+              onClick={() =>
+                void sendPayload({ v: 1, type: 'like', emoji: quickEmoji }).catch(() => {})
+              }
+              className="vox-press flex size-10 shrink-0 items-center justify-center rounded-full text-[24px] transition hover:bg-white/10 disabled:opacity-35"
             >
-              <ThumbsUp className="size-6 fill-current" aria-hidden="true" />
+              {quickEmoji}
             </button>
           )}
         </div>
@@ -668,6 +1013,96 @@ export function ConversationThread({
           Terenkripsi end-to-end
         </p>
       </form>
+
+      {settingsOpen ? (
+        <div
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 backdrop-blur-sm sm:items-center sm:p-6"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Pengaturan percakapan dengan ${displayName}`}
+        >
+          <section className="vox-panel-in max-h-[92dvh] w-full max-w-md overflow-y-auto rounded-t-[28px] bg-[#242526] p-5 text-white shadow-2xl sm:rounded-[28px]">
+            <div className="flex items-center gap-3">
+              <Avatar user={contact} size="lg" />
+              <div className="min-w-0 flex-1">
+                <h2 className="truncate text-xl font-bold">{displayName}</h2>
+                <p className="truncate text-sm text-white/55">
+                  {contact.displayName} · {contact.email}
+                </p>
+              </div>
+              <IconButton label="Tutup pengaturan percakapan" onClick={() => setSettingsOpen(false)} className="text-white">
+                <X className="size-6" aria-hidden="true" />
+              </IconButton>
+            </div>
+
+            <label className="mt-5 block">
+              <span className="text-sm font-semibold text-white/75">Nickname</span>
+              <input
+                value={nickname}
+                onChange={(event) => setNickname(event.target.value)}
+                maxLength={40}
+                placeholder={contact.displayName}
+                className="mt-2 h-11 w-full rounded-full bg-[#3a3b3c] px-4 text-sm text-white outline-none placeholder:text-white/40 focus:ring-2 focus:ring-[#0084ff]"
+              />
+              <span className="mt-1 block text-xs text-white/45">
+                Hanya terlihat olehmu di perangkat/akun ini.
+              </span>
+            </label>
+
+            <div className="mt-5">
+              <p className="text-sm font-semibold text-white/75">Tema chat</p>
+              <div className="mt-2 flex flex-wrap gap-2.5">
+                {CONVERSATION_THEMES.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    aria-label={`Tema ${item.label}`}
+                    aria-pressed={themeId === item.id}
+                    title={item.label}
+                    onClick={() => setThemeId(item.id)}
+                    className={cn(
+                      'vox-press size-11 rounded-full ring-2 ring-transparent ring-offset-2 ring-offset-[#242526]',
+                      themeId === item.id && 'ring-white',
+                    )}
+                    style={{ background: item.swatch }}
+                  />
+                ))}
+              </div>
+            </div>
+
+            <div className="mt-5">
+              <p className="text-sm font-semibold text-white/75">Emoji cepat</p>
+              <div className="mt-2 flex flex-wrap gap-1.5">
+                {QUICK_EMOJI_CHOICES.map((emoji) => (
+                  <button
+                    key={emoji}
+                    type="button"
+                    aria-label={`Emoji cepat ${emoji}`}
+                    aria-pressed={quickEmojiChoice === emoji}
+                    onClick={() => setQuickEmojiChoice(emoji)}
+                    className={cn(
+                      'vox-press flex size-11 items-center justify-center rounded-full text-[24px] hover:bg-white/10',
+                      quickEmojiChoice === emoji && 'bg-white/15 ring-2 ring-white/70',
+                    )}
+                  >
+                    {emoji}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <button
+              type="button"
+              disabled={settingsBusy}
+              onClick={() => void saveSettings()}
+              className="vox-press mt-6 h-12 w-full rounded-full font-semibold text-white disabled:opacity-40"
+              style={{ background: themeById(themeId).bubble }}
+            >
+              {settingsBusy ? 'Menyimpan…' : 'Simpan pengaturan'}
+            </button>
+          </section>
+        </div>
+      ) : null}
     </section>
   )
 }
