@@ -1,5 +1,7 @@
 'use client'
 
+import '@/app/lazy.css'
+
 import * as React from 'react'
 import {
   ArrowLeft,
@@ -21,10 +23,12 @@ import {
   Video,
   X,
 } from 'lucide-react'
-import { api, type ApiUser, type CallMode, type CallRecord } from '@/lib/api'
+import type { ApiUser, CallMode, CallRecord } from '@/lib/api'
+import { apiExtras } from '@/lib/api-extras'
 import { formatConversationTime, isOnline, presenceLabel, type LocalMessage } from '@/lib/chat'
 import { cn } from '@/lib/utils'
 import { Avatar, IconButton } from './messenger-ui'
+import { useRingtone } from '@/lib/ringtone'
 
 /** Panel sekunder Messenger sebagai chunk lazy agar Chats initial ringan. */
 
@@ -97,7 +101,7 @@ export function EmptyState({
         <button
           type="button"
           onClick={onAction}
-          className="mt-5 rounded-full bg-[#0084ff] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#0073e6]"
+          className="vox-press mt-5 min-h-11 rounded-full bg-[#0084ff] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#0073e6]"
         >
           {actionLabel}
         </button>
@@ -163,6 +167,7 @@ export function AuthScreen({
           {mode === 'register' ? (
             <input
               className={input}
+              aria-label="Nama tampilan"
               placeholder="Nama tampilan"
               autoComplete="name"
               required
@@ -172,6 +177,7 @@ export function AuthScreen({
           ) : null}
           <input
             className={input}
+            aria-label="Email"
             placeholder="Email"
             type="email"
             autoComplete="email"
@@ -181,6 +187,7 @@ export function AuthScreen({
           />
           <input
             className={input}
+            aria-label="Kata sandi"
             placeholder="Kata sandi (min. 8 karakter)"
             type="password"
             autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
@@ -189,7 +196,7 @@ export function AuthScreen({
             value={password}
             onChange={(event) => setPassword(event.target.value)}
           />
-          {error ? <p className="text-sm text-[#ff8fa3]">{error}</p> : null}
+          {error ? <p role="alert" className="text-sm text-[#ff8fa3]">{error}</p> : null}
           {!configured ? (
             <p className="text-sm text-[#ff8fa3]">Backend VuCall belum dikonfigurasi pada build ini.</p>
           ) : null}
@@ -264,10 +271,24 @@ export function CallsPanel({
               : call.direction === 'incoming'
                 ? PhoneIncoming
                 : PhoneOutgoing
-          const duration =
+          const durationSeconds =
             call.answeredAt && call.endedAt
-              ? ` · ${Math.max(1, Math.round((call.endedAt - call.answeredAt) / 60000))}m`
-              : ''
+              ? Math.max(0, Math.round((call.endedAt - call.answeredAt) / 1000))
+              : null
+          const duration =
+            durationSeconds === null
+              ? ''
+              : durationSeconds < 60
+                ? ` · ${durationSeconds} dtk`
+                : ` · ${Math.floor(durationSeconds / 60)}m ${String(durationSeconds % 60).padStart(2, '0')}d`
+          const statusLabel =
+            call.status === 'missed'
+              ? 'Tak terjawab'
+              : call.status === 'declined'
+                ? 'Ditolak'
+                : call.direction === 'incoming'
+                  ? 'Masuk'
+                  : 'Keluar'
           return (
             <div key={call.id} className="group mx-1 flex items-center gap-1 rounded-2xl pr-1 hover:bg-white/[0.06]">
               <button
@@ -283,7 +304,7 @@ export function CallsPanel({
                   <span className="mt-0.5 flex items-center gap-1.5 truncate text-sm text-white/55">
                     <Icon className={cn('size-4 shrink-0', missed && 'text-[#f02849]')} aria-hidden="true" />
                     <span className="truncate">
-                      {call.direction === 'incoming' ? 'Masuk' : 'Keluar'} ·{' '}
+                      {statusLabel} ·{' '}
                       {call.mode === 'video' ? 'Video' : 'Suara'} · {formatConversationTime(call.createdAt)}
                       {duration}
                     </span>
@@ -304,7 +325,7 @@ export function CallsPanel({
             icon={<Phone className="size-9" aria-hidden="true" />}
             title="Belum ada panggilan"
             body="Panggilan suara dan video yang kamu buat atau terima akan muncul di sini."
-            actionLabel="Lihat kontak"
+            actionLabel="Gabung kode ruang"
             onAction={onRoomCode}
           />
         ) : null}
@@ -332,6 +353,8 @@ export function PeoplePanel({
 }) {
   const [query, setQuery] = React.useState('')
   const [results, setResults] = React.useState<ApiUser[]>([])
+  const [searchedQuery, setSearchedQuery] = React.useState<string | null>(null)
+  const [addingId, setAddingId] = React.useState<string | null>(null)
   const [busy, setBusy] = React.useState(false)
   const [error, setError] = React.useState<string | null>(null)
   const active = contacts.filter((contact) => isOnline(contact.lastSeenAt))
@@ -349,8 +372,9 @@ export function PeoplePanel({
     setBusy(true)
     setError(null)
     try {
-      const { users } = await api.searchUsers(token, query.trim())
+      const { users } = await apiExtras.searchUsers(token, query.trim())
       setResults(users.filter((user) => user.id !== currentUser.id))
+      setSearchedQuery(query.trim())
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Pencarian gagal.')
     } finally {
@@ -367,7 +391,12 @@ export function PeoplePanel({
             <Search className="size-[18px] shrink-0" aria-hidden="true" />
             <input
               value={query}
-              onChange={(event) => setQuery(event.target.value)}
+              aria-label="Cari nama atau email"
+              onChange={(event) => {
+                setQuery(event.target.value)
+                setSearchedQuery(null)
+                setResults([])
+              }}
               onKeyDown={(event) => event.key === 'Enter' && void search()}
               placeholder="Cari nama atau email"
               className="min-w-0 flex-1 bg-transparent text-[15px] text-white outline-none placeholder:text-white/55"
@@ -377,12 +406,12 @@ export function PeoplePanel({
             type="button"
             disabled={busy || !query.trim()}
             onClick={() => void search()}
-            className="rounded-full bg-[#0084ff] px-4 text-sm font-semibold text-white disabled:opacity-40"
+            className="vox-press min-h-11 rounded-full bg-[#0084ff] px-4 text-sm font-semibold text-white disabled:opacity-40"
           >
             Cari
           </button>
         </div>
-        {error ? <p className="mt-2 text-sm text-[#ff8fa3]">{error}</p> : null}
+        {error ? <p role="alert" className="mt-2 text-sm text-[#ff8fa3]">{error}</p> : null}
       </header>
 
       <div className="scrollbar-thin min-h-0 flex-1 overflow-y-auto px-2 pb-24 md:pb-3">
@@ -396,28 +425,48 @@ export function PeoplePanel({
                   <Avatar user={result} />
                   <span className="min-w-0 flex-1">
                     <span className="block truncate font-medium text-white">{result.displayName}</span>
-                    <span className="block truncate text-sm text-white/50">{result.email}</span>
+                    <span className="block truncate text-sm text-white/60">
+                      {result.email} · {presenceLabel(result.lastSeenAt)}
+                    </span>
                   </span>
                   <button
                     type="button"
-                    aria-label={already ? `${result.displayName} sudah kontak` : `Tambah ${result.displayName}`}
-                    disabled={already}
-                    onClick={() =>
-                      void api.addContact(token, result.id).then(() => {
-                        setResults([])
-                        setQuery('')
-                        onContactsChanged()
-                      })
-                    }
-                    className="flex items-center gap-1.5 rounded-full bg-[#0084ff] px-3.5 py-2 text-sm font-semibold text-white disabled:bg-[#3a3b3c] disabled:text-white/50"
+                    aria-label={already ? `${result.displayName} sudah kontak` : `Tambah ${result.displayName} sebagai kontak dua arah`}
+                    disabled={already || addingId === result.id}
+                    onClick={() => {
+                      setAddingId(result.id)
+                      setError(null)
+                      void apiExtras
+                        .addContact(token, result.id)
+                        .then(() => {
+                          setResults([])
+                          setSearchedQuery(null)
+                          setQuery('')
+                          onContactsChanged()
+                        })
+                        .catch((err) =>
+                          setError(
+                            err instanceof Error ? err.message : 'Kontak gagal ditambahkan.',
+                          ),
+                        )
+                        .finally(() => setAddingId(null))
+                    }}
+                    className="vox-press flex min-h-11 items-center gap-1.5 rounded-full bg-[#0084ff] px-3.5 py-2 text-sm font-semibold text-white disabled:bg-[#3a3b3c] disabled:text-white/50"
                   >
                     {already ? <Check className="size-4" /> : <UserPlus className="size-4" />}
-                    {already ? 'Kontak' : 'Tambah'}
+                    {already ? 'Kontak' : addingId === result.id ? 'Menambah…' : 'Tambah'}
                   </button>
                 </div>
               )
             })}
           </section>
+        ) : null}
+
+        {searchedQuery && results.length === 0 ? (
+          <p className="px-4 py-3 text-sm text-white/60" role="status">
+            Tidak ada pengguna untuk “{searchedQuery}”. Periksa ejaan nama/email, atau minta
+            temanmu mendaftar dulu.
+          </p>
         ) : null}
 
         {active.length ? (
@@ -428,8 +477,9 @@ export function PeoplePanel({
                 <button
                   key={contact.id}
                   type="button"
+                  aria-label={`${displayNameFor(contact)}, aktif sekarang`}
                   onClick={() => onOpenChat(contact)}
-                  className="flex w-16 shrink-0 flex-col items-center gap-1.5"
+                  className="flex w-16 shrink-0 flex-col items-center gap-1.5 rounded-2xl py-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0084ff]"
                 >
                   <Avatar user={contact} size="lg" />
                   <span className="w-full truncate text-center text-xs text-white/75">
@@ -508,8 +558,16 @@ export function RoomCodeDialog({
   }
 
   return (
-    <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 backdrop-blur-sm sm:items-center sm:p-6" role="dialog" aria-modal="true" aria-label="Kode ruang">
-      <section className="vox-panel-in w-full max-w-md rounded-t-[28px] bg-[#242526] p-5 text-white shadow-2xl sm:rounded-[28px]">
+    <div
+      className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 backdrop-blur-sm sm:items-center sm:p-6"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Kode ruang"
+      onClick={(event) => {
+        if (event.target === event.currentTarget) onClose()
+      }}
+    >
+      <section className="vox-panel-in w-full max-w-md rounded-t-[28px] bg-[#242526] p-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] text-white shadow-2xl sm:rounded-[28px]">
         <div className="flex items-start gap-3">
           <span className="flex size-12 items-center justify-center rounded-full bg-[#263951] text-[#2d88ff]">
             <Hash className="size-6" aria-hidden="true" />
@@ -535,6 +593,7 @@ export function RoomCodeDialog({
         >
           <input
             value={room}
+            aria-label="Kode ruang"
             onChange={(event) => setRoom(event.target.value)}
             placeholder="Masukkan kode ruang"
             autoCapitalize="characters"
@@ -590,9 +649,9 @@ export function RoomCodeDialog({
 
 export function ErrorBanner({ message, onClose }: { message: string; onClose: () => void }) {
   return (
-    <div className="vox-banner-in mx-4 mb-2 flex items-center gap-2 rounded-2xl bg-[#f02849]/15 px-3 py-2 text-sm text-[#ff8fa3]">
+    <div role="alert" className="vox-banner-in mx-4 mb-2 flex items-center gap-2 rounded-2xl bg-[#f02849]/15 px-3 py-2 text-sm text-[#ff8fa3]">
       <span className="flex-1">{message}</span>
-      <button type="button" aria-label="Tutup error" onClick={onClose}>
+      <button type="button" aria-label="Tutup error" onClick={onClose} className="-m-1 flex size-10 shrink-0 items-center justify-center rounded-full">
         <X className="size-4" aria-hidden="true" />
       </button>
     </div>
@@ -624,6 +683,7 @@ export function UnlockBanner({ onUnlock }: { onUnlock: (password: string) => Pro
       <div className="mt-3 flex gap-2">
         <input
           type="password"
+          aria-label="Kata sandi akun"
           autoComplete="current-password"
           value={password}
           onChange={(event) => setPassword(event.target.value)}
@@ -633,23 +693,48 @@ export function UnlockBanner({ onUnlock }: { onUnlock: (password: string) => Pro
         <button
           type="submit"
           disabled={busy || !password}
-          className="rounded-full bg-[#0084ff] px-4 text-sm font-semibold text-white disabled:opacity-40"
+          className="vox-press min-h-11 rounded-full bg-[#0084ff] px-4 text-sm font-semibold text-white disabled:opacity-40"
         >
           {busy ? 'Membuka…' : 'Buka'}
         </button>
       </div>
-      {error ? <p className="mt-2 text-sm text-[#ff8fa3]">{error}</p> : null}
+      {error ? <p role="alert" className="mt-2 text-sm text-[#ff8fa3]">{error}</p> : null}
     </form>
   )
 }
 
 
+function HighlightedText({ text, query }: { text: string; query: string }) {
+  const needle = query.trim().toLowerCase()
+  if (!needle) return <>{text}</>
+  const parts: React.ReactNode[] = []
+  let rest = text
+  let key = 0
+  for (;;) {
+    const index = rest.toLowerCase().indexOf(needle)
+    if (index < 0) {
+      parts.push(rest)
+      break
+    }
+    if (index > 0) parts.push(rest.slice(0, index))
+    parts.push(
+      <mark key={key++} className="rounded bg-[#f5c33b]/80 px-0.5 text-black">
+        {rest.slice(index, index + needle.length)}
+      </mark>,
+    )
+    rest = rest.slice(index + needle.length)
+  }
+  return <>{parts}</>
+}
+
 export function MessageSearchResults({
   results,
+  query = '',
   displayNameFor,
   onOpen,
 }: {
   results: Array<{ contact: ApiUser; message: LocalMessage }>
+  query?: string
   displayNameFor: (contact: ApiUser) => string
   onOpen: (contact: ApiUser, messageId: string) => void
 }) {
@@ -668,9 +753,9 @@ export function MessageSearchResults({
             <span className="block truncate text-sm font-medium text-white">
               {displayNameFor(contact)}
             </span>
-            <span className="block truncate text-sm text-white/55">
+            <span className="block truncate text-sm text-white/70">
               {message.from === 'me' ? 'Kamu: ' : ''}
-              {message.text}
+              <HighlightedText text={message.text} query={query} />
             </span>
           </span>
           <span className="shrink-0 text-xs text-white/40">
@@ -721,8 +806,15 @@ export function IncomingCallBanner({
   onDecline: () => void
   onAnswer: () => void
 }) {
+  // Nada dering WebAudio ringan + getar (Android); berhenti saat banner
+  // hilang. Browser tanpa gestur sebelumnya tetap menampilkan banner.
+  useRingtone(true, 'incoming')
   return (
-    <div className="vox-banner-in fixed inset-x-3 top-3 z-50 mx-auto flex max-w-md items-center gap-3 rounded-[28px] bg-[#242526] p-4 shadow-2xl ring-1 ring-white/10">
+    <div
+      role="alertdialog"
+      aria-label={`Panggilan ${call.mode === 'video' ? 'video' : 'suara'} masuk dari ${displayName}`}
+      className="vox-banner-in fixed inset-x-3 top-[max(0.75rem,env(safe-area-inset-top))] z-50 mx-auto flex max-w-md items-center gap-3 rounded-[28px] bg-[#242526] p-4 shadow-2xl ring-1 ring-white/10"
+    >
       <Avatar user={call.peer} size="lg" />
       <div className="min-w-0 flex-1">
         <p className="truncate font-semibold text-white">{displayName}</p>
@@ -734,7 +826,7 @@ export function IncomingCallBanner({
         type="button"
         aria-label="Tolak panggilan"
         onClick={onDecline}
-        className="vox-press flex size-12 items-center justify-center rounded-full bg-[#f02849] text-white"
+        className="vox-press flex size-12 shrink-0 items-center justify-center rounded-full bg-[#f02849] text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
       >
         <Phone className="size-5 rotate-[135deg] fill-current" aria-hidden="true" />
       </button>
@@ -742,7 +834,7 @@ export function IncomingCallBanner({
         type="button"
         aria-label="Jawab panggilan"
         onClick={onAnswer}
-        className="vox-answer-pulse vox-press flex size-12 items-center justify-center rounded-full bg-[#31a24c] text-white"
+        className="vox-answer-pulse vox-press flex size-12 shrink-0 items-center justify-center rounded-full bg-[#31a24c] text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white"
       >
         {call.mode === 'video' ? (
           <Video className="size-6 fill-current" aria-hidden="true" />
