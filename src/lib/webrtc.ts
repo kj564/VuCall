@@ -1,6 +1,13 @@
 'use client'
 
 import type { Signaling } from './signaling'
+import {
+  rustBitratePlan,
+  rustCodecPreferenceScore,
+  rustNegotiationAction,
+  rustNetworkQuality,
+  rustReconnectDelayMs,
+} from './rust-core'
 
 // STUN can help establish direct paths. For restrictive networks, VuCall
 // fetches short-lived TURN credentials from a trusted HTTPS endpoint (Cloudflare
@@ -90,11 +97,20 @@ export type CallManagerHandlers = {
  *  - A bounded retry loop with backoff — the call is only ended by the user,
  *    never auto-dropped by a transient network blip.
  */
+export type CallManagerOptions = {
+  dataSaver?: boolean
+  audioOnly?: boolean
+}
+
 export class CallManager {
   private pc: RTCPeerConnection | null = null
   private signaling: Signaling
   private polite: boolean
   private handlers: CallManagerHandlers
+  private dataSaver: boolean
+  private audioOnly: boolean
+  private currentQuality: NetworkQuality = 3
+  private lastPlanKey = ''
 
   private localStream: MediaStream | null = null
   private senders: RTCRtpSender[] = []
@@ -152,10 +168,24 @@ export class CallManager {
     signaling: Signaling,
     polite: boolean,
     handlers: CallManagerHandlers,
+    options: CallManagerOptions = {},
   ) {
     this.signaling = signaling
     this.polite = polite
     this.handlers = handlers
+    this.dataSaver = Boolean(options.dataSaver)
+    this.audioOnly = Boolean(options.audioOnly)
+    signaling.setReconnectDelayProvider(rustReconnectDelayMs)
+  }
+
+  setDataSaver(enabled: boolean) {
+    this.dataSaver = enabled
+    this.lastPlanKey = ''
+    void this.applyAdaptivePlan(this.currentQuality)
+  }
+
+  getDataSaver() {
+    return this.dataSaver
   }
 
   get currentStatus() {
@@ -210,6 +240,8 @@ export class CallManager {
       const sender = pc.addTrack(track, stream)
       this.senders.push(sender)
     }
+    this.preferHardwareCodecs(pc)
+    void this.applyAdaptivePlan(this.currentQuality)
 
     // Aggregate incoming audio/video tracks into one stable MediaStream.
     // Browsers may expose distinct stream objects (or streamless tracks) for
@@ -264,10 +296,11 @@ export class CallManager {
       // browsers create offers at once, a public signaling broker can deliver
       // a glare sequence that leaves both sides stuck in "connecting".
       // The polite peer waits for the offer and answers it in handleSignal().
-      if (this.polite && pc.signalingState === 'stable') return
-      // If we're processing a remote offer, the answer is created in
-      // handleSignal — don't fire a competing offer.
-      if (pc.signalingState === 'have-remote-offer') return
+      if (
+        rustNegotiationAction(this.polite, pc.signalingState, 'negotiation-needed') !== 'offer'
+      ) {
+        return
+      }
       try {
         this.makingOffer = true
         const offer = await pc.createOffer()
@@ -318,6 +351,67 @@ export class CallManager {
     }
   }
 
+  /**
+   * Utamakan codec hardware: H.264/AVC untuk video dan Opus untuk audio,
+   * skor urutan dari inti Rust. Codec pendukung (RED/ULPFEC/RTX) tetap di
+   * belakang, tidak dibuang, agar negosiasi tidak gagal di browser lain.
+   */
+  private preferHardwareCodecs(pc: RTCPeerConnection) {
+    for (const transceiver of pc.getTransceivers()) {
+      const kind = transceiver.sender.track?.kind
+      if (kind !== 'audio' && kind !== 'video') continue
+      const capabilities = RTCRtpSender.getCapabilities?.(kind)
+      if (!capabilities?.codecs?.length || !transceiver.setCodecPreferences) continue
+      const sorted = [...capabilities.codecs].sort(
+        (a, b) => rustCodecPreferenceScore(a.mimeType) - rustCodecPreferenceScore(b.mimeType),
+      )
+      try {
+        transceiver.setCodecPreferences(sorted)
+      } catch {
+        // Browser menolak daftar codec; negosiasi bawaan tetap jalan.
+      }
+    }
+  }
+
+  /**
+   * Tangga bitrate adaptif dari inti Rust. Audio selalu prioritas tinggi
+   * agar suara tetap jernih saat video diturunkan di sinyal lemah.
+   */
+  private async applyAdaptivePlan(quality: NetworkQuality) {
+    const plan = rustBitratePlan(quality, this.dataSaver, this.audioOnly)
+    const key = `${quality}:${this.dataSaver}:${this.audioOnly}:${plan.videoBps}:${plan.audioBps}`
+    if (key === this.lastPlanKey) return
+    this.lastPlanKey = key
+    await Promise.all(
+      this.senders.map(async (sender) => {
+        const kind = sender.track?.kind
+        if (kind !== 'audio' && kind !== 'video') return
+        try {
+          const params = sender.getParameters()
+          if (!params.encodings?.length) params.encodings = [{}]
+          const encoding = params.encodings[0]
+          if (kind === 'audio') {
+            encoding.maxBitrate = plan.audioBps
+            encoding.priority = 'high'
+            encoding.networkPriority = 'high'
+          } else {
+            encoding.maxBitrate = Math.max(30_000, plan.videoBps)
+            encoding.maxFramerate = Math.max(5, plan.maxFramerate || 15)
+            encoding.scaleResolutionDownBy = Math.max(1, plan.scaleDownBy)
+            encoding.priority = quality <= 1 ? 'low' : 'medium'
+            encoding.networkPriority = quality <= 1 ? 'low' : 'medium'
+            params.degradationPreference = quality <= 1 ? 'maintain-framerate' : 'balanced'
+          }
+          await sender.setParameters(params)
+        } catch {
+          // setParameters bisa menolak sebelum negosiasi; monitor kualitas
+          // akan menerapkan lagi pada pengukuran berikutnya.
+          this.lastPlanKey = ''
+        }
+      }),
+    )
+  }
+
   /** Called by the caller when the callee joins the room. */
   onPeerJoined() {
     this.peerPresent = true
@@ -361,11 +455,16 @@ export class CallManager {
     try {
       if (msg.type === 'offer' || msg.type === 'answer') {
         const desc = msg.data as RTCSessionDescriptionInit
-        const offerCollision =
-          msg.type === 'offer' &&
-          (this.makingOffer || pc.signalingState !== 'stable')
-        this.ignoreOffer = !this.polite && offerCollision
-        if (this.ignoreOffer) return
+        if (msg.type === 'offer') {
+          const action = rustNegotiationAction(this.polite, pc.signalingState, 'remote-offer')
+          this.ignoreOffer = action === 'ignore' || (!this.polite && this.makingOffer)
+          if (this.ignoreOffer) return
+          if (action === 'rollback-answer' && pc.signalingState === 'have-local-offer') {
+            await pc.setLocalDescription({ type: 'rollback' })
+          }
+        } else {
+          this.ignoreOffer = false
+        }
 
         await pc.setRemoteDescription(desc)
         // Trickle ICE may arrive before the offer/answer over MQTT.
@@ -449,28 +548,16 @@ export class CallManager {
         }
       })
 
-      let quality: NetworkQuality = 4
+      const packetTotal = totalLost + totalReceived
+      const lossRatio = packetTotal > 0 ? totalLost / packetTotal : 0
+      let quality = rustNetworkQuality(roundTripTime, maxJitter, lossRatio)
       if (pc.iceConnectionState === 'failed' || pc.iceConnectionState === 'closed') {
         quality = 0
       } else if (pc.iceConnectionState !== 'connected' && pc.iceConnectionState !== 'completed') {
-        quality = 2
+        quality = Math.min(quality, 2) as NetworkQuality
       }
-
-      if (typeof roundTripTime === 'number') {
-        if (roundTripTime > 0.8) quality = Math.min(quality, 1) as NetworkQuality
-        else if (roundTripTime > 0.45) quality = Math.min(quality, 2) as NetworkQuality
-        else if (roundTripTime > 0.25) quality = Math.min(quality, 3) as NetworkQuality
-      }
-      if (maxJitter > 0.08) quality = Math.min(quality, 1) as NetworkQuality
-      else if (maxJitter > 0.04) quality = Math.min(quality, 2) as NetworkQuality
-
-      const packetTotal = totalLost + totalReceived
-      if (packetTotal > 0) {
-        const lossRatio = totalLost / packetTotal
-        if (lossRatio > 0.12) quality = Math.min(quality, 1) as NetworkQuality
-        else if (lossRatio > 0.05) quality = Math.min(quality, 2) as NetworkQuality
-        else if (lossRatio > 0.02) quality = Math.min(quality, 3) as NetworkQuality
-      }
+      this.currentQuality = quality
+      void this.applyAdaptivePlan(quality)
 
       this.handlers.onQuality?.(quality)
     } catch {
@@ -545,7 +632,7 @@ export class CallManager {
     this.reconnectAttempts = Math.min(this.reconnectAttempts + 1, this.maxReconnectAttempts)
     this.handlers.onReconnectAttempt?.(this.reconnectAttempts)
     this.setStatus('reconnecting', reason)
-    const delay = Math.min(15000, 1000 * 2 ** (this.reconnectAttempts - 1))
+    const delay = rustReconnectDelayMs(this.reconnectAttempts)
     await new Promise((r) => setTimeout(r, delay))
     try {
       await this.restartConnection(reason)
@@ -1067,11 +1154,14 @@ export type AcquiredMedia = {
 
 export async function acquireLocalMedia(
   facingMode: 'user' | 'environment' = 'user',
+  options: { dataSaver?: boolean } = {},
 ): Promise<AcquiredMedia> {
   const audioConstraints = {
     echoCancellation: true,
     noiseSuppression: true,
     autoGainControl: true,
+    channelCount: { ideal: 1 },
+    sampleRate: { ideal: 48000 },
   }
 
   // Try video and audio SEPARATELY — if the user grants camera but denies mic
@@ -1087,9 +1177,9 @@ export async function acquireLocalMedia(
     const vs = await navigator.mediaDevices.getUserMedia({
       video: {
         facingMode: { ideal: facingMode },
-        width: { ideal: 640 },
-        height: { ideal: 360 },
-        frameRate: { ideal: 24, max: 30 },
+        width: { ideal: options.dataSaver ? 480 : 640 },
+        height: { ideal: options.dataSaver ? 270 : 360 },
+        frameRate: { ideal: options.dataSaver ? 15 : 24, max: options.dataSaver ? 20 : 30 },
       },
       audio: false,
     })

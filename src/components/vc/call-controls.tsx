@@ -2,6 +2,7 @@
 
 import {
   FlipHorizontal,
+  Gauge,
   Maximize2,
   Mic,
   MicOff,
@@ -21,6 +22,8 @@ export type CallControlsProps = {
   sharing: boolean
   fullscreen: boolean
   mirror: boolean
+  dataSaver: boolean
+  onToggleDataSaver: () => void
   onToggleMic: () => void
   onToggleCam: () => void
   onToggleScreenShare: () => void
@@ -42,6 +45,8 @@ export function CallControls({
   sharing,
   fullscreen,
   mirror,
+  dataSaver,
+  onToggleDataSaver,
   onToggleMic,
   onToggleCam,
   onToggleScreenShare,
@@ -53,7 +58,7 @@ export function CallControls({
   disabled = false,
 }: CallControlsProps) {
   const item =
-    'flex size-11 shrink-0 items-center justify-center rounded-full bg-white/15 text-white backdrop-blur-xl transition hover:bg-white/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white disabled:cursor-not-allowed disabled:opacity-35 sm:size-12'
+    'vox-press flex size-11 shrink-0 items-center justify-center rounded-full bg-white/15 text-white backdrop-blur-xl transition hover:bg-white/25 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white disabled:cursor-not-allowed disabled:opacity-35 sm:size-12'
   const active = 'bg-white text-black hover:bg-white/90'
   const icon = 'size-[22px]'
 
@@ -132,10 +137,21 @@ export function CallControls({
       </button>
       <button
         type="button"
+        onClick={onToggleDataSaver}
+        disabled={disabled}
+        aria-label={dataSaver ? 'Matikan mode hemat data' : 'Nyalakan mode hemat data'}
+        aria-pressed={dataSaver}
+        title="Mode hemat data"
+        className={cn(item, dataSaver && active)}
+      >
+        <Gauge className={icon} />
+      </button>
+      <button
+        type="button"
         onClick={onEnd}
         aria-label="Akhiri panggilan"
         title="Akhiri panggilan"
-        className="flex h-11 shrink-0 items-center justify-center rounded-full bg-[#f02849] px-5 text-white shadow-lg shadow-[#f02849]/25 transition hover:bg-[#d81f3f] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#f02849] sm:h-12 sm:px-6"
+        className="vox-press flex h-11 shrink-0 items-center justify-center rounded-full bg-[#f02849] px-5 text-white shadow-lg shadow-[#f02849]/25 transition hover:bg-[#d81f3f] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#f02849] sm:h-12 sm:px-6"
       >
         <PhoneOff className={icon} />
       </button>

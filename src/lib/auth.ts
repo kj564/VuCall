@@ -1,16 +1,7 @@
 'use client'
 
-import { create } from 'zustand'
+import * as React from 'react'
 import { api, apiConfigured, type ApiUser } from './api'
-import {
-  fromB64,
-  generateIdentity,
-  initCrypto,
-  publicFromPrivate,
-  toB64,
-  unwrapPrivateKey,
-  wrapPrivateKey,
-} from './crypto'
 
 /**
  * Account session + E2EE identity management.
@@ -49,7 +40,13 @@ function saveJson(key: string, value: unknown) {
 }
 
 export async function ensureCrypto(): Promise<void> {
+  const { initCrypto } = await import('./crypto')
   await initCrypto({ basePath: process.env.NEXT_PUBLIC_BASE_PATH || '' })
+}
+
+async function cryptoModule() {
+  await ensureCrypto()
+  return import('./crypto')
 }
 
 type AuthState = {
@@ -63,6 +60,7 @@ type AuthState = {
   login: (email: string, password: string) => Promise<void>
   unlock: (password: string) => Promise<void>
   logout: () => Promise<void>
+  setUser: (user: ApiUser) => void
 }
 
 async function establishIdentity(
@@ -70,7 +68,8 @@ async function establishIdentity(
   user: ApiUser,
   password: string,
 ): Promise<{ privateKey: Uint8Array; publicKey: Uint8Array }> {
-  await ensureCrypto()
+  const { fromB64, generateIdentity, publicFromPrivate, toB64, unwrapPrivateKey, wrapPrivateKey } =
+    await cryptoModule()
   const stored = loadJson<StoredIdentity>(IDENTITY_KEY)
   if (stored && stored.userId === user.id) {
     try {
@@ -96,7 +95,19 @@ async function establishIdentity(
   return identity
 }
 
-export const useAuthStore = create<AuthState>((set, get) => ({
+let authState: AuthState
+const authListeners = new Set<() => void>()
+function setAuthState(partial: Partial<AuthState>) {
+  authState = { ...authState, ...partial }
+  for (const listener of authListeners) listener()
+}
+function getAuthState(): AuthState {
+  return authState
+}
+const set = setAuthState
+const get = getAuthState
+
+authState = {
   ready: false,
   token: null,
   user: null,
@@ -119,6 +130,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       // Identity private key stays wrapped until the password is entered
       // again; expose the public half so UI can show the fingerprint.
       const stored = loadJson<StoredIdentity>(IDENTITY_KEY)
+      const { fromB64 } = await import('./crypto')
       set({
         ready: true,
         token: session.token,
@@ -135,6 +147,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   register: async (email, password, displayName) => {
     const { token, user } = await api.register(email, password, displayName)
     const identity = await establishIdentity(token, user, password)
+    const { toB64 } = await import('./crypto')
     saveJson(SESSION_KEY, { token, user } satisfies StoredSession)
     set({ token, user: { ...user, identityPublicKey: toB64(identity.publicKey) }, ...identity })
   },
@@ -142,6 +155,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   login: async (email, password) => {
     const { token, user } = await api.login(email, password)
     const identity = await establishIdentity(token, user, password)
+    const { toB64 } = await import('./crypto')
     saveJson(SESSION_KEY, { token, user } satisfies StoredSession)
     set({ token, user: { ...user, identityPublicKey: toB64(identity.publicKey) }, ...identity })
   },
@@ -152,10 +166,31 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     await get().login(current.email, password)
   },
 
+  setUser: (user) => {
+    const { token } = get()
+    if (token) saveJson(SESSION_KEY, { token, user } satisfies StoredSession)
+    set({ user })
+  },
+
   logout: async () => {
     const { token } = get()
     if (token) await api.logout(token).catch(() => {})
     localStorage.removeItem(SESSION_KEY)
     set({ token: null, user: null, privateKey: null, publicKey: null })
   },
-}))
+}
+
+export function useAuthStore(): AuthState
+export function useAuthStore<T>(selector: (state: AuthState) => T): T
+export function useAuthStore<T>(selector?: (state: AuthState) => T): AuthState | T {
+  const state = React.useSyncExternalStore(
+    (listener) => {
+      authListeners.add(listener)
+      return () => authListeners.delete(listener)
+    },
+    getAuthState,
+    getAuthState,
+  )
+  return selector ? selector(state) : state
+}
+useAuthStore.getState = getAuthState

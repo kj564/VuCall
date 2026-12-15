@@ -155,6 +155,19 @@ export function isCryptoInitialized(): boolean {
   return wasm !== null
 }
 
+/**
+ * Akses ekspor inti Rust untuk modul lazy `rust-core.ts` (motion,
+ * signaling, kualitas, pencarian). Mengembalikan null sebelum WASM
+ * dimuat agar shell awal tidak perlu menunggu inti untuk tampil.
+ */
+export function getCoreExports(): Record<string, unknown> | null {
+  return wasm as unknown as Record<string, unknown> | null
+}
+
+export function getCoreMemory(): WebAssembly.Memory | null {
+  return memory
+}
+
 function ensureInit(): WasmExports {
   if (!wasm || !memory) {
     throw new Error('crypto module not initialized: await initCrypto() first')

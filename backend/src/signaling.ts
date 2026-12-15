@@ -36,6 +36,17 @@ function isChatRoom(room: string): boolean {
 }
 
 /**
+ * Room inbox personal `inbox:<userId>` (divalidasi Worker: hanya pemilik).
+ * Berbeda dari room call/chat: satu user boleh punya banyak socket
+ * (tab/perangkat), tidak ada peer, dan client tidak boleh mengirim sinyal
+ * apa pun selain ping. Server mendorong event generik realtime
+ * (pesan/panggilan/status berubah) lewat fetch internal Worker -> DO.
+ */
+function isInboxRoom(room: string): boolean {
+  return room.startsWith("inbox:");
+}
+
+/**
  * Normalisasi data typing menjadi boolean. Client boleh mengirim boolean
  * langsung atau objek kecil {isTyping: boolean} / {typing: boolean};
  * yang di-relay selalu boolean agar bentuknya pasti untuk penerima.
@@ -95,6 +106,43 @@ export class SignalingRoom {
   }
 
   async fetch(request: Request): Promise<Response> {
+    // Notifikasi internal Worker -> DO. Header ini hanya bisa dipasang
+    // Worker pemilik binding (client tidak bisa menjangkau DO langsung),
+    // sama seperti x-vucall-user-id di bawah.
+    if (request.method === "POST" && request.headers.get("x-vucall-internal-notify") === "1") {
+      let event: Record<string, unknown>;
+      try {
+        const parsed: unknown = await request.json();
+        if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new Error("bad");
+        event = parsed as Record<string, unknown>;
+      } catch {
+        return new Response(JSON.stringify({ error: "invalid_json" }), {
+          status: 400,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      // Hanya field metadata yang dikenal yang diteruskan. Envelope/plaintext
+      // tidak pernah masuk jalur ini; client mengambil pesan via API E2EE.
+      const payload = {
+        kind: "inbox-event",
+        event: typeof event.event === "string" ? event.event : "changed",
+        peerId: typeof event.peerId === "string" ? event.peerId : null,
+        messageId: typeof event.messageId === "string" ? event.messageId : null,
+        callId: typeof event.callId === "string" ? event.callId : null,
+        mode: event.mode === "audio" || event.mode === "video" ? event.mode : null,
+        status: typeof event.status === "string" ? event.status : null,
+      };
+      let delivered = 0;
+      for (const peer of this.peers()) {
+        if (!isInboxRoom(peer.att.room)) continue;
+        send(peer.ws, payload);
+        delivered += 1;
+      }
+      return new Response(JSON.stringify({ ok: true, delivered }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }
     if (request.headers.get("Upgrade")?.toLowerCase() !== "websocket") {
       return new Response(JSON.stringify({ error: "expected_websocket" }), {
         status: 426,
@@ -120,6 +168,15 @@ export class SignalingRoom {
     const existing = this.peers();
     const sameUser = existing.filter((p) => p.att.userId === userId);
     const others = existing.filter((p) => p.att.userId !== userId);
+
+    if (isInboxRoom(room)) {
+      // Inbox personal: banyak socket pemilik yang sama boleh hidup
+      // bersamaan; tidak ada caller/peer dan tidak ada penggantian.
+      this.ctx.acceptWebSocket(server);
+      server.serializeAttachment({ userId, room, caller: false } satisfies Attachment);
+      send(server, { kind: "joined", room, you: userId, youAreCaller: false, peers: [] });
+      return new Response(null, { status: 101, webSocket: client });
+    }
 
     if (sameUser.length === 0 && others.length >= 2) {
       // Room penuh: terima sebentar agar client menerima {kind:'room-full'}
@@ -189,6 +246,11 @@ export class SignalingRoom {
       return;
     }
 
+    if (isInboxRoom(att.room) && msg.kind !== "ping") {
+      send(ws, { kind: "error", error: "inbox_is_receive_only" });
+      return;
+    }
+
     switch (msg.kind) {
       case "ping":
         send(ws, { kind: "pong" });
@@ -254,7 +316,7 @@ export class SignalingRoom {
 
   async webSocketClose(ws: WebSocket): Promise<void> {
     const att = this.attachment(ws);
-    if (!att || att.rejected) return;
+    if (!att || att.rejected || isInboxRoom(att.room)) return;
 
     const remaining = this.peers(ws);
     // Bila user yang sama masih punya koneksi pengganti, ini bukan "pergi".

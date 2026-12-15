@@ -19,6 +19,15 @@ export type ApiUser = {
   displayName: string
   identityPublicKey: string | null
   lastSeenAt?: number | null
+  avatarUpdatedAt?: number | null
+}
+
+export type ConversationSetting = {
+  peerId: string
+  nickname: string | null
+  theme: string
+  quickEmoji: string
+  updatedAt: number
 }
 
 export type StoredMessage = {
@@ -63,7 +72,7 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(
+export async function apiRequest<T>(
   path: string,
   options: { method?: string; token?: string; body?: unknown } = {},
 ): Promise<T> {
@@ -88,58 +97,75 @@ async function request<T>(
 
 export const api = {
   register: (email: string, password: string, displayName: string) =>
-    request<{ token: string; user: ApiUser }>('/api/auth/register', {
+    apiRequest<{ token: string; user: ApiUser }>('/api/auth/register', {
       method: 'POST',
       body: { email, password, displayName },
     }),
   login: (email: string, password: string) =>
-    request<{ token: string; user: ApiUser }>('/api/auth/login', {
+    apiRequest<{ token: string; user: ApiUser }>('/api/auth/login', {
       method: 'POST',
       body: { email, password },
     }),
-  logout: (token: string) => request('/api/auth/logout', { method: 'POST', token }),
-  me: (token: string) => request<{ user: ApiUser }>('/api/me', { token }),
+  logout: (token: string) => apiRequest('/api/auth/logout', { method: 'POST', token }),
+  me: (token: string) => apiRequest<{ user: ApiUser }>('/api/me', { token }),
   putIdentityKey: (token: string, publicKey: string) =>
-    request('/api/me/identity-key', { method: 'PUT', token, body: { publicKey } }),
+    apiRequest('/api/me/identity-key', { method: 'PUT', token, body: { publicKey } }),
   searchUsers: (token: string, q: string) =>
-    request<{ users: ApiUser[] }>(`/api/users/search?q=${encodeURIComponent(q)}`, { token }),
+    apiRequest<{ users: ApiUser[] }>(`/api/users/search?q=${encodeURIComponent(q)}`, { token }),
   getUser: (token: string, id: string) =>
-    request<{ user: ApiUser }>(`/api/users/${encodeURIComponent(id)}`, { token }),
-  listContacts: (token: string) => request<{ contacts: ApiUser[] }>('/api/contacts', { token }),
+    apiRequest<{ user: ApiUser }>(`/api/users/${encodeURIComponent(id)}`, { token }),
+  listContacts: (token: string) => apiRequest<{ contacts: ApiUser[] }>('/api/contacts', { token }),
   addContact: (token: string, contactId: string) =>
-    request('/api/contacts', { method: 'POST', token, body: { contactId } }),
+    apiRequest('/api/contacts', { method: 'POST', token, body: { contactId } }),
   removeContact: (token: string, contactId: string) =>
-    request(`/api/contacts/${encodeURIComponent(contactId)}`, { method: 'DELETE', token }),
+    apiRequest(`/api/contacts/${encodeURIComponent(contactId)}`, { method: 'DELETE', token }),
   sendMessage: (token: string, recipientId: string, envelope: string) =>
-    request<{ id: string; createdAt: number; message: StoredMessage }>('/api/messages', {
+    apiRequest<{ id: string; createdAt: number; message: StoredMessage }>('/api/messages', {
       method: 'POST',
       token,
       body: { recipientId, envelope },
     }),
   listMessages: (token: string, withId: string, since = 0) =>
-    request<{ messages: StoredMessage[] }>(
+    apiRequest<{ messages: StoredMessage[] }>(
       `/api/messages?with=${encodeURIComponent(withId)}&since=${since}`,
       { token },
     ),
   ackMessages: (token: string, ids: string[]) =>
-    request('/api/messages/ack', { method: 'POST', token, body: { ids } }),
+    apiRequest('/api/messages/ack', { method: 'POST', token, body: { ids } }),
   listConversations: (token: string) =>
-    request<{ conversations: ConversationSummary[] }>('/api/conversations', { token }),
+    apiRequest<{ conversations: ConversationSummary[] }>('/api/conversations', { token }),
+  listConversationSettings: (token: string) =>
+    apiRequest<{ settings: ConversationSetting[] }>('/api/conversation-settings', { token }),
+  putConversationSetting: (
+    token: string,
+    peerId: string,
+    setting: { nickname: string | null; theme: string; quickEmoji: string },
+  ) =>
+    apiRequest<{ setting: ConversationSetting }>(
+      `/api/conversation-settings/${encodeURIComponent(peerId)}`,
+      { method: 'PUT', token, body: setting },
+    ),
   presence: (token: string) =>
-    request<{ ok: true; lastSeenAt: number }>('/api/presence', { method: 'POST', token }),
-  listCalls: (token: string) => request<{ calls: CallRecord[] }>('/api/calls', { token }),
+    apiRequest<{ ok: true; lastSeenAt: number }>('/api/presence', { method: 'POST', token }),
+  listCalls: (token: string) => apiRequest<{ calls: CallRecord[] }>('/api/calls', { token }),
   createCall: (token: string, calleeId: string, mode: CallMode) =>
-    request<{ call: CallRecord }>('/api/calls', {
+    apiRequest<{ call: CallRecord }>('/api/calls', {
       method: 'POST',
       token,
       body: { calleeId, mode },
     }),
   updateCall: (token: string, callId: string, status: CallStatus) =>
-    request<{ call: CallRecord }>(`/api/calls/${encodeURIComponent(callId)}`, {
+    apiRequest<{ call: CallRecord }>(`/api/calls/${encodeURIComponent(callId)}`, {
       method: 'PATCH',
       token,
       body: { status },
     }),
+}
+
+/** URL foto profil publik dengan cache-buster versi avatar. */
+export function avatarUrl(user: Pick<ApiUser, 'id' | 'avatarUpdatedAt'>): string | null {
+  if (!apiConfigured || !user.avatarUpdatedAt) return null
+  return `${API_URL}/api/users/${encodeURIComponent(user.id)}/avatar?v=${user.avatarUpdatedAt}`
 }
 
 /** WebSocket URL for the signaling Durable Object. */
@@ -153,6 +179,11 @@ export function signalingWsUrl(room: string, token: string): string {
 export function pairRoomId(a: string, b: string): string {
   const [x, y] = [a, b].sort()
   return `pair:${x}:${y}`
+}
+
+/** Room inbox realtime personal; Worker hanya mengizinkan pemiliknya. */
+export function inboxRoomId(userId: string): string {
+  return `inbox:${userId}`
 }
 
 /** Separate authenticated room for typing presence. Keeping it apart from

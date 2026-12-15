@@ -12,6 +12,10 @@ workers_dev = true
 # (boleh beberapa origin dipisah koma).
 [vars]
 ALLOWED_ORIGIN = "https://kj564.github.io"
+# Web Push VAPID: public key + subject sebagai vars; private key adalah
+# Worker secret VAPID_PRIVATE_KEY (terpasang di dashboard, jangan commit).
+VAPID_PUBLIC_KEY = "BLkjDyD-c7D5hIJZekI2O_i3bIyvXPQC0506lgkMpnbpbT6YCj32rrP3VeEJ1vT7GDhuwBpJSUWAGItIOf8hfs0"
+VAPID_SUBJECT = "mailto:ukhelda@gmail.com"
 
 [[d1_databases]]
 binding = "DB"
@@ -31,3 +35,10 @@ new_sqlite_classes = ["SignalingRoom"]
 
 [observability]
 enabled = true
+
+
+
+# Lampiran besar R2 (P3): ciphertext saja; kunci file hanya di payload E2EE.
+[[r2_buckets]]
+binding = "ATTACHMENTS"
+bucket_name = "vucall-attachments"

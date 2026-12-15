@@ -14,13 +14,19 @@ import {
   SESSION_TTL_MS,
   verifyPassword,
 } from "./crypto";
+import {
+  genericPushPayload,
+  sendWebPush,
+  vapidConfigFromEnv,
+  type GenericPushPayload,
+} from "./push";
 import { hitRateLimit } from "./ratelimit";
 import { MAX_ENVELOPE_BYTES, SignalingRoom } from "./signaling";
 import { toPublicUser, type Env, type UserRow } from "./types";
 
 export { SignalingRoom };
 
-const MAX_BODY_BYTES = 128 * 1024; // envelope maks 64 KiB + overhead JSON
+const MAX_BODY_BYTES = 192 * 1024; // envelope 64 KiB / avatar 96 KiB + overhead JSON/base64
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const ROOM_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,191}$/;
 // Pair rooms are `pair:<userIdA>:<userIdB>` (sorted). Only the two named
@@ -33,6 +39,8 @@ const PAIR_ROOM_RE = /^pair:([^:]+):([^:]+)$/;
 // join (enforced in handleWebSocket). Any other `chat:` room is rejected
 // outright instead of falling through to the generic-room path.
 const CHAT_PAIR_ROOM_RE = /^chat:pair:([^:]+):([^:]+)$/;
+// Inbox realtime personal: hanya pemilik userId yang boleh join.
+const INBOX_ROOM_RE = /^inbox:([^:]+)$/;
 const UUID_RE =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -45,6 +53,18 @@ const PRESENCE_LIMIT = 60; // heartbeat presence per user per menit
 const PRESENCE_WINDOW_MS = 60 * 1000;
 const CALL_LIMIT = 30; // panggilan baru per user per menit
 const CALL_WINDOW_MS = 60 * 1000;
+const PROFILE_LIMIT = 30; // update profil/avatar per user per 10 menit
+const PROFILE_WINDOW_MS = 10 * 60 * 1000;
+const PUSH_LIMIT = 30; // subscription/test push per user per 10 menit
+const PUSH_WINDOW_MS = 10 * 60 * 1000;
+const MAX_AVATAR_BYTES = 96 * 1024;
+const ATTACHMENT_LIMIT = 60; // init/unggah lampiran per user per 10 menit
+const ATTACHMENT_WINDOW_MS = 10 * 60 * 1000;
+const ATTACHMENT_DOWNLOAD_LIMIT = 180; // unduh lampiran per user per menit
+const MAX_ATTACHMENT_CIPHERTEXT_BYTES = 25 * 1024 * 1024 + 16; // plaintext 25 MiB + tag GCM
+const CONVERSATION_THEMES = new Set([
+  "blue", "purple", "pink", "green", "orange", "teal", "red", "mono",
+]);
 
 const encoder = new TextEncoder();
 
@@ -161,7 +181,7 @@ async function authenticateToken(env: Env, token: string): Promise<AuthUser | nu
   if (!token || token.length > 256) return null;
   const tokenHash = await hashToken(token);
   const row = await env.DB.prepare(
-    `SELECT u.id, u.email, u.display_name, u.identity_pubkey, u.created_at, u.last_seen_at,
+    `SELECT u.id, u.email, u.display_name, u.identity_pubkey, u.created_at, u.last_seen_at, u.avatar_updated_at,
             s.token_hash, s.expires_at
        FROM sessions s JOIN users u ON u.id = s.user_id
       WHERE s.token_hash = ?`,
@@ -183,6 +203,127 @@ async function authenticate(env: Env, request: Request): Promise<AuthUser | null
   const match = /^Bearer\s+(.+)$/i.exec(header);
   if (!match?.[1]) return null;
   return authenticateToken(env, match[1].trim());
+}
+
+
+// ---------------------------------------------------------------------------
+// Realtime inbox + Web Push generik
+// ---------------------------------------------------------------------------
+
+interface InboxEvent {
+  event: "message" | "call" | "call-status" | "read" | "profile" | "settings";
+  peerId?: string;
+  messageId?: string;
+  callId?: string;
+  mode?: "audio" | "video";
+  status?: string;
+}
+
+/** Dorong event metadata ke semua socket inbox user. Return jumlah socket. */
+async function notifyInbox(env: Env, userId: string, event: InboxEvent): Promise<number> {
+  try {
+    const stub = env.SIGNALING.get(env.SIGNALING.idFromName(`inbox:${userId}`));
+    const response = await stub.fetch("https://vucall.internal/notify", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-vucall-internal-notify": "1",
+      },
+      body: JSON.stringify(event),
+    });
+    if (!response.ok) return 0;
+    const body = (await response.json().catch(() => null)) as { delivered?: unknown } | null;
+    return typeof body?.delivered === "number" ? body.delivered : 0;
+  } catch {
+    return 0;
+  }
+}
+
+interface PushSubscriptionRow {
+  id: string;
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+}
+
+/**
+ * Kirim Web Push generik ke semua perangkat user. Payload tidak pernah
+ * berisi plaintext/nama/ID percakapan (lihat push.ts). Subscription yang
+ * dinyatakan hilang oleh push service (404/410) dihapus.
+ */
+async function sendPushToUser(
+  env: Env,
+  userId: string,
+  kind: GenericPushPayload["kind"],
+): Promise<{ configured: boolean; subscriptions: number; sent: number; failed: number }> {
+  const config = vapidConfigFromEnv(env);
+  if (!config) return { configured: false, subscriptions: 0, sent: 0, failed: 0 };
+  const { results } = await env.DB.prepare(
+    `SELECT id, endpoint, p256dh, auth FROM push_subscriptions
+      WHERE user_id = ? ORDER BY updated_at DESC LIMIT 20`,
+  )
+    .bind(userId)
+    .all<PushSubscriptionRow>();
+  let sent = 0;
+  let failed = 0;
+  await Promise.all(
+    results.map(async (subscription) => {
+      try {
+        const result = await sendWebPush(
+          subscription,
+          genericPushPayload(kind),
+          config,
+        );
+        if (result.ok) {
+          sent += 1;
+          await env.DB.prepare(
+            `UPDATE push_subscriptions
+                SET last_success_at = ?, failure_count = 0
+              WHERE id = ?`,
+          )
+            .bind(Date.now(), subscription.id)
+            .run();
+        } else if (result.gone) {
+          failed += 1;
+          await env.DB.prepare("DELETE FROM push_subscriptions WHERE id = ?")
+            .bind(subscription.id)
+            .run();
+        } else {
+          failed += 1;
+          await env.DB.prepare(
+            "UPDATE push_subscriptions SET failure_count = failure_count + 1 WHERE id = ?",
+          )
+            .bind(subscription.id)
+            .run();
+        }
+      } catch {
+        failed += 1;
+        await env.DB.prepare(
+          "UPDATE push_subscriptions SET failure_count = failure_count + 1 WHERE id = ?",
+        )
+          .bind(subscription.id)
+          .run()
+          .catch(() => {});
+      }
+    }),
+  );
+  return { configured: true, subscriptions: results.length, sent, failed };
+}
+
+/**
+ * Realtime dulu; push hanya bila tidak ada socket inbox aktif. Saat PWA
+ * iOS tersuspensi socket biasanya tertutup, sehingga push yang membangunkan.
+ * Bila aplikasi sedang terbuka, banner/thread realtime cukup dan pengguna
+ * tidak menerima notifikasi ganda.
+ */
+async function notifyUser(
+  env: Env,
+  userId: string,
+  event: InboxEvent,
+  pushKind?: GenericPushPayload["kind"],
+): Promise<void> {
+  const delivered = await notifyInbox(env, userId, event);
+  if (delivered === 0 && pushKind) await sendPushToUser(env, userId, pushKind);
 }
 
 // ---------------------------------------------------------------------------
@@ -213,6 +354,7 @@ async function handleRegister(env: Env, request: Request): Promise<Response> {
     identity_pubkey: null,
     created_at: now,
     last_seen_at: now,
+    avatar_updated_at: 0,
   };
   try {
     await env.DB.prepare(
@@ -242,7 +384,7 @@ async function handleLogin(env: Env, request: Request): Promise<Response> {
   if (!email || !password) return fail(env, request, 400, "invalid_credentials_format");
 
   const row = await env.DB.prepare(
-    `SELECT id, email, display_name, identity_pubkey, created_at, last_seen_at,
+    `SELECT id, email, display_name, identity_pubkey, created_at, last_seen_at, avatar_updated_at,
             password_hash, password_salt, kdf_iterations
        FROM users WHERE email = ?`,
   )
@@ -309,7 +451,7 @@ async function handleSearchUsers(
   // Escape wildcard LIKE agar q diperlakukan harfiah sebagai prefix.
   const prefix = q.replace(/[\\%_]/g, (c) => `\\${c}`) + "%";
   const { results } = await env.DB.prepare(
-    `SELECT id, email, display_name, identity_pubkey, created_at, last_seen_at
+    `SELECT id, email, display_name, identity_pubkey, created_at, last_seen_at, avatar_updated_at
        FROM users
       WHERE email LIKE ? ESCAPE '\\' AND id != ?
       ORDER BY email
@@ -332,7 +474,7 @@ async function handleAddContact(
   if (contactId === me.id) return fail(env, request, 400, "cannot_add_self");
 
   const contact = await env.DB.prepare(
-    "SELECT id, email, display_name, identity_pubkey, created_at, last_seen_at FROM users WHERE id = ?",
+    "SELECT id, email, display_name, identity_pubkey, created_at, last_seen_at, avatar_updated_at FROM users WHERE id = ?",
   )
     .bind(contactId)
     .first<UserRow>();
@@ -362,7 +504,7 @@ async function handleListContacts(
   me: AuthUser,
 ): Promise<Response> {
   const { results } = await env.DB.prepare(
-    `SELECT u.id, u.email, u.display_name, u.identity_pubkey, u.created_at, u.last_seen_at
+    `SELECT u.id, u.email, u.display_name, u.identity_pubkey, u.created_at, u.last_seen_at, u.avatar_updated_at
        FROM contacts c JOIN users u ON u.id = c.contact_id
       WHERE c.user_id = ?
       ORDER BY u.display_name, u.email`,
@@ -391,6 +533,7 @@ async function handlePostMessage(
   env: Env,
   request: Request,
   me: AuthUser,
+  ctx: ExecutionContext,
 ): Promise<Response> {
   if (!hitRateLimit(`msg:${me.id}`, MESSAGE_LIMIT, MESSAGE_WINDOW_MS)) {
     return fail(env, request, 429, "rate_limited");
@@ -421,6 +564,15 @@ async function handlePostMessage(
   )
     .bind(id, me.id, recipientId, body.envelope, createdAt)
     .run();
+  // Realtime inbox; Web Push generik hanya bila penerima tidak terhubung.
+  ctx.waitUntil(
+    notifyUser(
+      env,
+      recipientId,
+      { event: "message", peerId: me.id, messageId: id },
+      "message",
+    ),
+  );
   // `message` lengkap untuk client baru; id/createdAt top-level dipertahankan
   // untuk kompatibilitas client lama.
   return json(env, request, 201, {
@@ -489,6 +641,7 @@ async function handleAckMessages(
   env: Env,
   request: Request,
   me: AuthUser,
+  ctx: ExecutionContext,
 ): Promise<Response> {
   const body = await readJsonBody(request);
   if (!body) return fail(env, request, 400, "invalid_json");
@@ -502,13 +655,512 @@ async function handleAckMessages(
     ids.push(valid);
   }
   const placeholders = ids.map(() => "?").join(",");
+  const { results: senders } = await env.DB.prepare(
+    `SELECT DISTINCT sender_id FROM messages
+      WHERE recipient_id = ? AND delivered_at IS NULL AND id IN (${placeholders})`,
+  )
+    .bind(me.id, ...ids)
+    .all<{ sender_id: string }>();
   const res = await env.DB.prepare(
     `UPDATE messages SET delivered_at = ?
       WHERE recipient_id = ? AND delivered_at IS NULL AND id IN (${placeholders})`,
   )
     .bind(Date.now(), me.id, ...ids)
     .run();
+  if ((res.meta.changes ?? 0) > 0) {
+    for (const sender of senders) {
+      ctx.waitUntil(notifyInbox(env, sender.sender_id, { event: "read", peerId: me.id }));
+    }
+  }
   return json(env, request, 200, { ok: true, updated: res.meta.changes ?? 0 });
+}
+
+
+// ---------------------------------------------------------------------------
+// Profil, foto, pengaturan percakapan, Web Push (P1)
+// ---------------------------------------------------------------------------
+
+async function fetchPublicUser(env: Env, id: string): Promise<UserRow | null> {
+  return env.DB.prepare(
+    `SELECT id, email, display_name, identity_pubkey, created_at, last_seen_at,
+            avatar_updated_at
+       FROM users WHERE id = ?`,
+  )
+    .bind(id)
+    .first<UserRow>();
+}
+
+async function handleUpdateProfile(
+  env: Env,
+  request: Request,
+  me: AuthUser,
+): Promise<Response> {
+  if (!hitRateLimit(`profile:${me.id}`, PROFILE_LIMIT, PROFILE_WINDOW_MS)) {
+    return fail(env, request, 429, "rate_limited");
+  }
+  const body = await readJsonBody(request);
+  if (!body) return fail(env, request, 400, "invalid_json");
+  const hasName = Object.prototype.hasOwnProperty.call(body, "displayName");
+  const hasAvatar = Object.prototype.hasOwnProperty.call(body, "avatarDataUrl");
+  if (!hasName && !hasAvatar) return fail(env, request, 400, "nothing_to_update");
+
+  let displayName = me.display_name;
+  if (hasName) {
+    const valid = validDisplayName(body.displayName);
+    if (!valid) return fail(env, request, 400, "invalid_display_name");
+    displayName = valid;
+  }
+
+  let avatarData: string | null | undefined;
+  let avatarMime: string | null | undefined;
+  let avatarUpdatedAt = me.avatar_updated_at ?? 0;
+  if (hasAvatar) {
+    if (body.avatarDataUrl === null) {
+      avatarData = null;
+      avatarMime = null;
+      avatarUpdatedAt = 0;
+    } else if (typeof body.avatarDataUrl === "string") {
+      const match = /^data:(image\/(?:jpeg|png|webp));base64,([A-Za-z0-9+/=]+)$/.exec(
+        body.avatarDataUrl,
+      );
+      const bytes = match?.[2] ? base64ToBytes(match[2]) : null;
+      if (!match?.[1] || !bytes || bytes.byteLength === 0 || bytes.byteLength > MAX_AVATAR_BYTES) {
+        return fail(env, request, 400, "invalid_avatar");
+      }
+      // Simpan base64 kanonik hasil re-encode, bukan string client apa adanya.
+      avatarData = bytesToBase64(bytes);
+      avatarMime = match[1];
+      avatarUpdatedAt = Date.now();
+    } else {
+      return fail(env, request, 400, "invalid_avatar");
+    }
+  }
+
+  if (hasAvatar) {
+    await env.DB.prepare(
+      `UPDATE users
+          SET display_name = ?, avatar_data = ?, avatar_mime = ?, avatar_updated_at = ?
+        WHERE id = ?`,
+    )
+      .bind(displayName, avatarData ?? null, avatarMime ?? null, avatarUpdatedAt, me.id)
+      .run();
+  } else {
+    await env.DB.prepare("UPDATE users SET display_name = ? WHERE id = ?")
+      .bind(displayName, me.id)
+      .run();
+  }
+  const updated = await fetchPublicUser(env, me.id);
+  return json(env, request, 200, { user: toPublicUser(updated ?? me) });
+}
+
+/**
+ * Foto profil publik (seperti Messenger): <img> tidak bisa mengirim Bearer
+ * token. Yang terekspos hanya gambar yang memang dipilih user sebagai foto
+ * profil, di-cache lama dan divalidasi ETag avatar_updated_at. UUID user
+ * tetap harus diketahui; endpoint ini tidak bisa enumerasi daftar user.
+ */
+async function handleGetAvatar(
+  env: Env,
+  request: Request,
+  userId: string,
+): Promise<Response> {
+  if (!validUserId(userId)) return fail(env, request, 400, "invalid_user_id");
+  const row = await env.DB.prepare(
+    "SELECT avatar_data, avatar_mime, avatar_updated_at FROM users WHERE id = ?",
+  )
+    .bind(userId)
+    .first<{ avatar_data: string | null; avatar_mime: string | null; avatar_updated_at: number }>();
+  const bytes = row?.avatar_data ? base64ToBytes(row.avatar_data) : null;
+  if (!row?.avatar_mime || !bytes) return fail(env, request, 404, "avatar_not_found");
+  const etag = `"avatar-${row.avatar_updated_at}"`;
+  const headers: Record<string, string> = {
+    "Content-Type": row.avatar_mime,
+    "Cache-Control": "public, max-age=31536000, immutable",
+    ETag: etag,
+    ...corsHeaders(env, request),
+  };
+  if (request.headers.get("If-None-Match") === etag) {
+    return new Response(null, { status: 304, headers });
+  }
+  return new Response(bytes as BodyInit, { status: 200, headers });
+}
+
+interface ConversationSettingRow {
+  peer_id: string;
+  nickname: string | null;
+  theme: string;
+  quick_emoji: string;
+  updated_at: number;
+}
+
+function toPublicConversationSetting(row: ConversationSettingRow) {
+  return {
+    peerId: row.peer_id,
+    nickname: row.nickname,
+    theme: row.theme,
+    quickEmoji: row.quick_emoji,
+    updatedAt: row.updated_at,
+  };
+}
+
+async function handleListConversationSettings(
+  env: Env,
+  request: Request,
+  me: AuthUser,
+): Promise<Response> {
+  const { results } = await env.DB.prepare(
+    `SELECT peer_id, nickname, theme, quick_emoji, updated_at
+       FROM conversation_settings WHERE user_id = ? ORDER BY updated_at DESC LIMIT 500`,
+  )
+    .bind(me.id)
+    .all<ConversationSettingRow>();
+  return json(env, request, 200, {
+    settings: results.map(toPublicConversationSetting),
+  });
+}
+
+async function handlePutConversationSetting(
+  env: Env,
+  request: Request,
+  me: AuthUser,
+  peerId: string,
+): Promise<Response> {
+  if (!validUserId(peerId) || peerId === me.id) {
+    return fail(env, request, 400, "invalid_peer_id");
+  }
+  const peer = await fetchPublicUser(env, peerId);
+  if (!peer) return fail(env, request, 404, "user_not_found");
+  const body = await readJsonBody(request);
+  if (!body) return fail(env, request, 400, "invalid_json");
+
+  let nickname: string | null = null;
+  if (body.nickname !== null && body.nickname !== undefined && body.nickname !== "") {
+    if (typeof body.nickname !== "string") return fail(env, request, 400, "invalid_nickname");
+    nickname = body.nickname.trim();
+    if (nickname.length === 0) nickname = null;
+    else if (nickname.length > 40) return fail(env, request, 400, "invalid_nickname");
+  }
+  const theme = typeof body.theme === "string" ? body.theme : "blue";
+  if (!CONVERSATION_THEMES.has(theme)) return fail(env, request, 400, "invalid_theme");
+  const quickEmoji = typeof body.quickEmoji === "string" ? body.quickEmoji.trim() : "👍";
+  if (
+    quickEmoji.length === 0 ||
+    quickEmoji.length > 16 ||
+    /[\s<>\u0000-\u001f\u007f]/u.test(quickEmoji)
+  ) {
+    return fail(env, request, 400, "invalid_quick_emoji");
+  }
+
+  const updatedAt = Date.now();
+  await env.DB.prepare(
+    `INSERT INTO conversation_settings
+       (user_id, peer_id, nickname, theme, quick_emoji, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(user_id, peer_id) DO UPDATE SET
+       nickname = excluded.nickname,
+       theme = excluded.theme,
+       quick_emoji = excluded.quick_emoji,
+       updated_at = excluded.updated_at`,
+  )
+    .bind(me.id, peerId, nickname, theme, quickEmoji, updatedAt)
+    .run();
+  return json(env, request, 200, {
+    setting: toPublicConversationSetting({
+      peer_id: peerId,
+      nickname,
+      theme,
+      quick_emoji: quickEmoji,
+      updated_at: updatedAt,
+    }),
+  });
+}
+
+async function handlePushConfig(
+  env: Env,
+  request: Request,
+  _me: AuthUser,
+): Promise<Response> {
+  const config = vapidConfigFromEnv(env);
+  return json(env, request, 200, {
+    configured: Boolean(config),
+    publicKey: config?.publicKey ?? null,
+  });
+}
+
+function validPushSubscription(body: JsonBody): {
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+} | null {
+  const endpoint = typeof body.endpoint === "string" ? body.endpoint.trim() : "";
+  const keys =
+    typeof body.keys === "object" && body.keys !== null && !Array.isArray(body.keys)
+      ? (body.keys as Record<string, unknown>)
+      : null;
+  const p256dh = typeof keys?.p256dh === "string" ? keys.p256dh : "";
+  const auth = typeof keys?.auth === "string" ? keys.auth : "";
+  if (endpoint.length === 0 || endpoint.length > 2048) return null;
+  try {
+    if (new URL(endpoint).protocol !== "https:") return null;
+  } catch {
+    return null;
+  }
+  const p256dhBytes = base64ToBytes(p256dh);
+  const authBytes = base64ToBytes(auth);
+  if (!p256dhBytes || p256dhBytes.byteLength !== 65 || p256dhBytes[0] !== 0x04) return null;
+  if (!authBytes || authBytes.byteLength < 16 || authBytes.byteLength > 64) return null;
+  return { endpoint, p256dh, auth };
+}
+
+async function handleSavePushSubscription(
+  env: Env,
+  request: Request,
+  me: AuthUser,
+): Promise<Response> {
+  if (!hitRateLimit(`push:${me.id}`, PUSH_LIMIT, PUSH_WINDOW_MS)) {
+    return fail(env, request, 429, "rate_limited");
+  }
+  const body = await readJsonBody(request);
+  if (!body) return fail(env, request, 400, "invalid_json");
+  const subscription = validPushSubscription(body);
+  if (!subscription) return fail(env, request, 400, "invalid_subscription");
+  const now = Date.now();
+  const userAgent = request.headers.get("User-Agent")?.slice(0, 256) ?? null;
+  // Endpoint unik per browser/PWA. Bila perangkat berganti akun, endpoint
+  // dipindah ke akun yang baru login agar notifikasi tidak salah orang.
+  await env.DB.prepare(
+    `INSERT INTO push_subscriptions
+       (id, user_id, endpoint, p256dh, auth, user_agent, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(endpoint) DO UPDATE SET
+       user_id = excluded.user_id,
+       p256dh = excluded.p256dh,
+       auth = excluded.auth,
+       user_agent = excluded.user_agent,
+       updated_at = excluded.updated_at,
+       failure_count = 0`,
+  )
+    .bind(
+      crypto.randomUUID(),
+      me.id,
+      subscription.endpoint,
+      subscription.p256dh,
+      subscription.auth,
+      userAgent,
+      now,
+      now,
+    )
+    .run();
+  return json(env, request, 201, { ok: true });
+}
+
+async function handleDeletePushSubscription(
+  env: Env,
+  request: Request,
+  me: AuthUser,
+): Promise<Response> {
+  const body = await readJsonBody(request);
+  if (!body || typeof body.endpoint !== "string") {
+    return fail(env, request, 400, "invalid_endpoint");
+  }
+  const res = await env.DB.prepare(
+    "DELETE FROM push_subscriptions WHERE user_id = ? AND endpoint = ?",
+  )
+    .bind(me.id, body.endpoint)
+    .run();
+  return json(env, request, 200, { ok: true, removed: (res.meta.changes ?? 0) > 0 });
+}
+
+async function handleTestPush(
+  env: Env,
+  request: Request,
+  me: AuthUser,
+): Promise<Response> {
+  if (!hitRateLimit(`push-test:${me.id}`, 10, PUSH_WINDOW_MS)) {
+    return fail(env, request, 429, "rate_limited");
+  }
+  const result = await sendPushToUser(env, me.id, "test");
+  if (!result.configured) return fail(env, request, 503, "push_not_configured");
+  if (result.subscriptions === 0) return fail(env, request, 404, "no_push_subscription");
+  return json(env, request, 200, { ok: result.sent > 0, ...result });
+}
+
+// ---------------------------------------------------------------------------
+// Lampiran besar terenkripsi R2 (P3)
+// ---------------------------------------------------------------------------
+
+interface AttachmentRow {
+  id: string;
+  owner_id: string;
+  recipient_id: string;
+  object_key: string;
+  size_bytes: number;
+  status: "pending" | "uploaded";
+  created_at: number;
+  uploaded_at: number | null;
+  expires_at: number;
+}
+
+async function fetchAttachment(env: Env, id: string): Promise<AttachmentRow | null> {
+  return env.DB.prepare(
+    `SELECT id, owner_id, recipient_id, object_key, size_bytes, status,
+            created_at, uploaded_at, expires_at
+       FROM attachments WHERE id = ?`,
+  )
+    .bind(id)
+    .first<AttachmentRow>();
+}
+
+async function handleAttachmentConfig(
+  env: Env,
+  request: Request,
+  _me: AuthUser,
+): Promise<Response> {
+  return json(env, request, 200, {
+    configured: Boolean(env.ATTACHMENTS),
+    maxBytes: MAX_ATTACHMENT_CIPHERTEXT_BYTES,
+  });
+}
+
+async function handleInitAttachment(
+  env: Env,
+  request: Request,
+  me: AuthUser,
+): Promise<Response> {
+  if (!env.ATTACHMENTS) return fail(env, request, 503, "attachment_storage_not_configured");
+  if (!hitRateLimit(`attachment:${me.id}`, ATTACHMENT_LIMIT, ATTACHMENT_WINDOW_MS)) {
+    return fail(env, request, 429, "rate_limited");
+  }
+  const body = await readJsonBody(request);
+  if (!body) return fail(env, request, 400, "invalid_json");
+  const recipientId = validUserId(body.recipientId);
+  if (!recipientId || recipientId === me.id) {
+    return fail(env, request, 400, "invalid_recipient_id");
+  }
+  const size = body.size;
+  if (
+    typeof size !== "number" ||
+    !Number.isSafeInteger(size) ||
+    size <= 0 ||
+    size > MAX_ATTACHMENT_CIPHERTEXT_BYTES
+  ) {
+    return fail(env, request, 413, "attachment_too_large");
+  }
+  const recipient = await env.DB.prepare("SELECT id FROM users WHERE id = ?")
+    .bind(recipientId)
+    .first();
+  if (!recipient) return fail(env, request, 404, "user_not_found");
+
+  const now = Date.now();
+  // Bersihkan pending kedaluwarsa milik pengunggah; objek uploaded tidak
+  // kedaluwarsa karena pesan E2EE dapat merujuknya kapan pun.
+  await env.DB.prepare(
+    "DELETE FROM attachments WHERE owner_id = ? AND status = 'pending' AND expires_at <= ?",
+  )
+    .bind(me.id, now)
+    .run();
+  const id = crypto.randomUUID();
+  const objectKey = `attachments/${id}`;
+  await env.DB.prepare(
+    `INSERT INTO attachments
+       (id, owner_id, recipient_id, object_key, size_bytes, status,
+        created_at, uploaded_at, expires_at)
+     VALUES (?, ?, ?, ?, ?, 'pending', ?, NULL, ?)`,
+  )
+    .bind(id, me.id, recipientId, objectKey, size, now, now + 24 * 60 * 60 * 1000)
+    .run();
+  return json(env, request, 201, {
+    attachment: {
+      id,
+      uploadPath: `/api/attachments/${id}/upload`,
+      maxBytes: MAX_ATTACHMENT_CIPHERTEXT_BYTES,
+    },
+  });
+}
+
+async function handleUploadAttachment(
+  env: Env,
+  request: Request,
+  me: AuthUser,
+  attachmentId: string,
+): Promise<Response> {
+  if (!env.ATTACHMENTS) return fail(env, request, 503, "attachment_storage_not_configured");
+  if (!validUserId(attachmentId)) return fail(env, request, 400, "invalid_attachment_id");
+  if (!hitRateLimit(`attachment:${me.id}`, ATTACHMENT_LIMIT, ATTACHMENT_WINDOW_MS)) {
+    return fail(env, request, 429, "rate_limited");
+  }
+  const attachment = await fetchAttachment(env, attachmentId);
+  if (!attachment) return fail(env, request, 404, "attachment_not_found");
+  if (attachment.owner_id !== me.id) return fail(env, request, 403, "forbidden");
+  if (attachment.status === "uploaded") {
+    return json(env, request, 200, { ok: true, attachment: { id: attachment.id } });
+  }
+  if (attachment.expires_at <= Date.now()) {
+    return fail(env, request, 410, "attachment_upload_expired");
+  }
+  const declaredLength = Number(request.headers.get("Content-Length") ?? NaN);
+  if (Number.isFinite(declaredLength) && declaredLength !== attachment.size_bytes) {
+    return fail(env, request, 400, "attachment_size_mismatch");
+  }
+  const ciphertext = await request.arrayBuffer();
+  if (ciphertext.byteLength !== attachment.size_bytes) {
+    return fail(env, request, 400, "attachment_size_mismatch");
+  }
+  await env.ATTACHMENTS.put(attachment.object_key, ciphertext, {
+    httpMetadata: { contentType: "application/octet-stream" },
+  });
+  await env.DB.prepare(
+    "UPDATE attachments SET status = 'uploaded', uploaded_at = ? WHERE id = ? AND status = 'pending'",
+  )
+    .bind(Date.now(), attachment.id)
+    .run();
+  return json(env, request, 200, { ok: true, attachment: { id: attachment.id } });
+}
+
+async function handleDownloadAttachment(
+  env: Env,
+  request: Request,
+  me: AuthUser,
+  attachmentId: string,
+): Promise<Response> {
+  if (!env.ATTACHMENTS) return fail(env, request, 503, "attachment_storage_not_configured");
+  if (!validUserId(attachmentId)) return fail(env, request, 400, "invalid_attachment_id");
+  if (!hitRateLimit(`attachment-download:${me.id}`, ATTACHMENT_DOWNLOAD_LIMIT, 60 * 1000)) {
+    return fail(env, request, 429, "rate_limited");
+  }
+  const attachment = await fetchAttachment(env, attachmentId);
+  if (!attachment || attachment.status !== "uploaded") {
+    return fail(env, request, 404, "attachment_not_found");
+  }
+  if (attachment.owner_id !== me.id && attachment.recipient_id !== me.id) {
+    return fail(env, request, 403, "forbidden");
+  }
+  const object = await env.ATTACHMENTS.get(attachment.object_key);
+  if (!object) return fail(env, request, 404, "attachment_not_found");
+  return new Response(object.body, {
+    status: 200,
+    headers: {
+      "Content-Type": "application/octet-stream",
+      "Content-Length": String(attachment.size_bytes),
+      "Cache-Control": "private, no-store",
+      ...corsHeaders(env, request),
+    },
+  });
+}
+
+async function handleDeleteAttachment(
+  env: Env,
+  request: Request,
+  me: AuthUser,
+  attachmentId: string,
+): Promise<Response> {
+  if (!validUserId(attachmentId)) return fail(env, request, 400, "invalid_attachment_id");
+  const attachment = await fetchAttachment(env, attachmentId);
+  if (!attachment) return fail(env, request, 404, "attachment_not_found");
+  if (attachment.owner_id !== me.id) return fail(env, request, 403, "forbidden");
+  if (env.ATTACHMENTS) await env.ATTACHMENTS.delete(attachment.object_key);
+  await env.DB.prepare("DELETE FROM attachments WHERE id = ?").bind(attachment.id).run();
+  return json(env, request, 200, { ok: true, removed: true });
 }
 
 // ---------------------------------------------------------------------------
@@ -561,7 +1213,7 @@ async function handleListConversations(
         WHERE sender_id = ? OR recipient_id = ?
      )
      SELECT u.id, u.email, u.display_name, u.identity_pubkey, u.created_at,
-            u.last_seen_at,
+            u.last_seen_at, u.avatar_updated_at,
             lm.id AS lm_id, lm.sender_id AS lm_sender_id,
             lm.recipient_id AS lm_recipient_id, lm.envelope AS lm_envelope,
             lm.created_at AS lm_created_at, lm.delivered_at AS lm_delivered_at,
@@ -653,7 +1305,7 @@ async function fetchCall(env: Env, id: string): Promise<CallRow | null> {
 
 async function fetchUser(env: Env, id: string): Promise<UserRow | null> {
   return env.DB.prepare(
-    "SELECT id, email, display_name, identity_pubkey, created_at, last_seen_at FROM users WHERE id = ?",
+    "SELECT id, email, display_name, identity_pubkey, created_at, last_seen_at, avatar_updated_at FROM users WHERE id = ?",
   )
     .bind(id)
     .first<UserRow>();
@@ -663,6 +1315,7 @@ async function handleCreateCall(
   env: Env,
   request: Request,
   me: AuthUser,
+  ctx: ExecutionContext,
 ): Promise<Response> {
   if (!hitRateLimit(`call:${me.id}`, CALL_LIMIT, CALL_WINDOW_MS)) {
     return fail(env, request, 429, "rate_limited");
@@ -695,6 +1348,14 @@ async function handleCreateCall(
   )
     .bind(call.id, call.caller_id, call.callee_id, call.mode, call.created_at)
     .run();
+  ctx.waitUntil(
+    notifyUser(
+      env,
+      calleeId,
+      { event: "call", peerId: me.id, callId: call.id, mode: call.mode, status: "ringing" },
+      "call",
+    ),
+  );
   return json(env, request, 201, { call: toPublicCall(call, me.id, callee) });
 }
 
@@ -705,6 +1366,7 @@ interface CallHistoryRow extends CallRow {
   peer_identity_pubkey: string | null;
   peer_created_at: number;
   peer_last_seen_at: number | null;
+  peer_avatar_updated_at: number | null;
 }
 
 async function handleListCalls(
@@ -719,7 +1381,8 @@ async function handleListCalls(
             p.display_name AS peer_display_name,
             p.identity_pubkey AS peer_identity_pubkey,
             p.created_at AS peer_created_at,
-            p.last_seen_at AS peer_last_seen_at
+            p.last_seen_at AS peer_last_seen_at,
+            p.avatar_updated_at AS peer_avatar_updated_at
        FROM calls c
        JOIN users p
          ON p.id = CASE WHEN c.caller_id = ? THEN c.callee_id ELSE c.caller_id END
@@ -738,6 +1401,7 @@ async function handleListCalls(
         identity_pubkey: row.peer_identity_pubkey,
         created_at: row.peer_created_at,
         last_seen_at: row.peer_last_seen_at,
+        avatar_updated_at: row.peer_avatar_updated_at,
       }),
     ),
   });
@@ -757,6 +1421,7 @@ async function handlePatchCall(
   request: Request,
   me: AuthUser,
   callId: string,
+  ctx: ExecutionContext,
 ): Promise<Response> {
   if (!validUserId(callId)) return fail(env, request, 400, "invalid_call_id");
   const body = await readJsonBody(request);
@@ -818,6 +1483,15 @@ async function handlePatchCall(
     answered_at: answeredAt,
     ended_at: endedAt,
   };
+  ctx.waitUntil(
+    notifyInbox(env, peer.id, {
+      event: "call-status",
+      peerId: me.id,
+      callId: call.id,
+      mode: call.mode,
+      status: target,
+    }),
+  );
   return json(env, request, 200, { call: toPublicCall(updated, me.id, peer) });
 }
 
@@ -837,6 +1511,13 @@ async function handleWebSocket(env: Env, request: Request, url: URL): Promise<Re
   const pair = PAIR_ROOM_RE.exec(room);
   if (pair && me.id !== pair[1] && me.id !== pair[2]) {
     return fail(env, request, 403, "not_a_pair_member");
+  }
+  if (room.startsWith("inbox:")) {
+    const inbox = INBOX_ROOM_RE.exec(room);
+    if (!inbox?.[1] || !validUserId(inbox[1])) {
+      return fail(env, request, 400, "invalid_inbox_room");
+    }
+    if (me.id !== inbox[1]) return fail(env, request, 403, "not_inbox_owner");
   }
   if (room.startsWith("chat:")) {
     const chatPair = CHAT_PAIR_ROOM_RE.exec(room);
@@ -865,7 +1546,7 @@ async function handleWebSocket(env: Env, request: Request, url: URL): Promise<Re
 // ---------------------------------------------------------------------------
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     const { pathname } = url;
     const method = request.method.toUpperCase();
@@ -877,6 +1558,11 @@ export default {
 
       if (pathname === "/" && method === "GET") {
         return json(env, request, 200, { ok: true, service: "vucall-backend" });
+      }
+
+      const avatarMatch = /^\/api\/users\/([^/]+)\/avatar$/.exec(pathname);
+      if (avatarMatch?.[1] && method === "GET") {
+        return await handleGetAvatar(env, request, decodeURIComponent(avatarMatch[1]));
       }
 
       if (pathname === "/ws" && method === "GET") {
@@ -905,6 +1591,9 @@ export default {
         if (pathname === "/api/me" && method === "GET") {
           return json(env, request, 200, { user: toPublicUser(me) });
         }
+        if (pathname === "/api/me/profile" && method === "PUT") {
+          return await handleUpdateProfile(env, request, me);
+        }
         if (pathname === "/api/me/identity-key" && method === "PUT") {
           return await handlePutIdentityKey(env, request, me);
         }
@@ -916,7 +1605,7 @@ export default {
           const id = validUserId(decodeURIComponent(userMatch[1]));
           if (!id) return fail(env, request, 400, "invalid_user_id");
           const row = await env.DB.prepare(
-            "SELECT id, email, display_name, identity_pubkey, created_at, last_seen_at FROM users WHERE id = ?",
+            "SELECT id, email, display_name, identity_pubkey, created_at, last_seen_at, avatar_updated_at FROM users WHERE id = ?",
           )
             .bind(id)
             .first<UserRow>();
@@ -939,13 +1628,69 @@ export default {
           );
         }
         if (pathname === "/api/messages" && method === "POST") {
-          return await handlePostMessage(env, request, me);
+          return await handlePostMessage(env, request, me, ctx);
         }
         if (pathname === "/api/messages" && method === "GET") {
           return await handleListMessages(env, request, me, url);
         }
         if (pathname === "/api/messages/ack" && method === "POST") {
-          return await handleAckMessages(env, request, me);
+          return await handleAckMessages(env, request, me, ctx);
+        }
+        if (pathname === "/api/conversation-settings" && method === "GET") {
+          return await handleListConversationSettings(env, request, me);
+        }
+        const settingMatch = /^\/api\/conversation-settings\/([^/]+)$/.exec(pathname);
+        if (settingMatch?.[1] && method === "PUT") {
+          return await handlePutConversationSetting(
+            env,
+            request,
+            me,
+            decodeURIComponent(settingMatch[1]),
+          );
+        }
+        if (pathname === "/api/push/config" && method === "GET") {
+          return await handlePushConfig(env, request, me);
+        }
+        if (pathname === "/api/push/subscriptions" && method === "POST") {
+          return await handleSavePushSubscription(env, request, me);
+        }
+        if (pathname === "/api/push/subscriptions" && method === "DELETE") {
+          return await handleDeletePushSubscription(env, request, me);
+        }
+        if (pathname === "/api/push/test" && method === "POST") {
+          return await handleTestPush(env, request, me);
+        }
+        if (pathname === "/api/attachments/config" && method === "GET") {
+          return await handleAttachmentConfig(env, request, me);
+        }
+        if (pathname === "/api/attachments/init" && method === "POST") {
+          return await handleInitAttachment(env, request, me);
+        }
+        const attachmentUploadMatch = /^\/api\/attachments\/([^/]+)\/upload$/.exec(pathname);
+        if (attachmentUploadMatch?.[1] && method === "PUT") {
+          return await handleUploadAttachment(
+            env,
+            request,
+            me,
+            decodeURIComponent(attachmentUploadMatch[1]),
+          );
+        }
+        const attachmentMatch = /^\/api\/attachments\/([^/]+)$/.exec(pathname);
+        if (attachmentMatch?.[1] && method === "GET") {
+          return await handleDownloadAttachment(
+            env,
+            request,
+            me,
+            decodeURIComponent(attachmentMatch[1]),
+          );
+        }
+        if (attachmentMatch?.[1] && method === "DELETE") {
+          return await handleDeleteAttachment(
+            env,
+            request,
+            me,
+            decodeURIComponent(attachmentMatch[1]),
+          );
         }
         if (pathname === "/api/presence" && method === "POST") {
           return await handlePresence(env, request, me);
@@ -954,7 +1699,7 @@ export default {
           return await handleListConversations(env, request, me);
         }
         if (pathname === "/api/calls" && method === "POST") {
-          return await handleCreateCall(env, request, me);
+          return await handleCreateCall(env, request, me, ctx);
         }
         if (pathname === "/api/calls" && method === "GET") {
           return await handleListCalls(env, request, me);
@@ -966,6 +1711,7 @@ export default {
             request,
             me,
             decodeURIComponent(callMatch[1]),
+            ctx,
           );
         }
         return fail(env, request, 404, "not_found");

@@ -1,7 +1,7 @@
 'use client'
 
 import React, { useEffect, useRef, useState } from 'react'
-import { useRouter, useSearchParams } from 'next/navigation'
+import { navigate, useSearchParamsState } from '@/lib/router'
 import {
   ArrowLeft,
   Eye,
@@ -79,8 +79,7 @@ async function enterPiP(v: HTMLVideoElement): Promise<boolean> {
 }
 
 export function CallRoom() {
-  const router = useRouter()
-  const searchParams = useSearchParams()
+  const searchParams = useSearchParamsState()
   const roomId = searchParams.get('room') || ''
   const peerParamId = searchParams.get('peer') || ''
   const peerName = searchParams.get('name') || roomId
@@ -166,6 +165,25 @@ export function CallRoom() {
   const [joined, setJoined] = useState(false)
   const [canSwitchCamera, setCanSwitchCamera] = useState(false)
   const [showEffects, setShowEffects] = useState(false)
+  const [dataSaver, setDataSaver] = useState(
+    () => typeof window !== 'undefined' && localStorage.getItem('vucall:data-saver') === '1',
+  )
+  const toggleDataSaver = () => {
+    setDataSaver((previous) => {
+      const next = !previous
+      try {
+        localStorage.setItem('vucall:data-saver', next ? '1' : '0')
+      } catch {}
+      managerRef.current?.setDataSaver(next)
+      toast({
+        title: next ? 'Mode hemat data aktif' : 'Mode hemat data mati',
+        description: next
+          ? 'Video diturunkan, audio tetap diprioritaskan.'
+          : 'Kualitas video mengikuti jaringan.',
+      })
+      return next
+    })
+  }
 
   // Detect whether the current device exposes more than one camera.
   useEffect(() => {
@@ -198,7 +216,7 @@ export function CallRoom() {
   useEffect(() => {
     if (!roomId) return
     let disposed = false
-    void acquireLocalMedia().then((acq) => {
+    void acquireLocalMedia('user', { dataSaver: localStorage.getItem('vucall:data-saver') === '1' }).then((acq) => {
       if (disposed) {
         acq.cleanup()
         return
@@ -251,7 +269,7 @@ export function CallRoom() {
         onQuality: (q) => {
           if (!disposed) setNetworkQuality(q)
         },
-      })
+      }, { dataSaver: localStorage.getItem('vucall:data-saver') === '1', audioOnly: callMode === 'audio' })
       managerRef.current = manager
       // Drain any signals that arrived before the manager was ready.
       for (const m of pendingSignals.current) {
@@ -426,7 +444,7 @@ export function CallRoom() {
       const nextStatus = callDirection === 'incoming' && !connected ? 'declined' : 'ended'
       void api.updateCall(token, callId, nextStatus).catch(() => {})
     }
-    router.push(peerParamId ? `/?chat=${encodeURIComponent(peerParamId)}` : '/')
+    navigate(peerParamId ? `/?chat=${encodeURIComponent(peerParamId)}` : '/')
   }
 
   function handleReaction(emoji: string) {
@@ -619,7 +637,7 @@ export function CallRoom() {
           onSubmit={(event) => {
             event.preventDefault()
             if (!authUser) {
-              router.push('/')
+              navigate('/')
               return
             }
             setUnlocking(true)
@@ -658,7 +676,7 @@ export function CallRoom() {
           </button>
           <button
             type="button"
-            onClick={() => router.push(peerParamId ? `/?chat=${encodeURIComponent(peerParamId)}` : '/')}
+            onClick={() => navigate(peerParamId ? `/?chat=${encodeURIComponent(peerParamId)}` : '/')}
             className="mt-2 h-11 w-full rounded-full font-medium text-[#2d88ff] hover:bg-white/5"
           >
             Kembali ke Chats
@@ -679,7 +697,7 @@ export function CallRoom() {
         roomId={roomId}
         displayName={peerName}
         mode={callMode}
-        onBack={() => router.push(peerParamId ? `/?chat=${encodeURIComponent(peerParamId)}` : '/')}
+        onBack={() => navigate(peerParamId ? `/?chat=${encodeURIComponent(peerParamId)}` : '/')}
         onToggleMic={handleToggleMic}
         onToggleCam={handleToggleCam}
         onToggleMirror={handleToggleMirror}
@@ -709,7 +727,7 @@ export function CallRoom() {
         </p>
         <button
           type="button"
-          onClick={() => router.push('/')}
+          onClick={() => navigate('/')}
           className="mt-2 inline-flex items-center gap-2 rounded-full bg-[#0084ff] px-5 py-2.5 text-sm font-semibold text-white transition hover:bg-[#0073e6] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0084ff]"
         >
           <ArrowLeft className="size-4" aria-hidden="true" />
@@ -732,7 +750,7 @@ export function CallRoom() {
             className="h-full w-full"
             placeholder={
               <div className="flex h-full w-full flex-col items-center justify-center gap-4 bg-[radial-gradient(circle_at_50%_38%,rgba(0,132,255,0.22),transparent_24rem)] px-6 text-center">
-                <div className="relative flex size-24 items-center justify-center rounded-full bg-gradient-to-br from-[#0084ff] via-[#7b2ff7] to-[#f107a3] text-2xl font-bold shadow-2xl shadow-[#0084ff]/20">
+                <div className="vox-idle relative flex size-24 items-center justify-center rounded-full bg-gradient-to-br from-[#0084ff] via-[#7b2ff7] to-[#f107a3] text-2xl font-bold shadow-2xl shadow-[#0084ff]/20">
                   {peerName.slice(0, 2).toUpperCase() || 'VC'}
                   <span className="absolute bottom-1 right-1 size-6 rounded-full border-4 border-black bg-[#31a24c]" />
                 </div>
@@ -797,6 +815,18 @@ export function CallRoom() {
                     <CallTimer startedAt={callStartedAt} running={connected} />
                     <span className="text-white/35">·</span>
                     <QualityBars quality={networkQuality} />
+                    <span>
+                      {networkQuality >= 4
+                        ? 'Sangat baik'
+                        : networkQuality === 3
+                          ? 'Baik'
+                          : networkQuality === 2
+                            ? 'Cukup'
+                            : networkQuality === 1
+                              ? 'Lemah'
+                              : 'Terputus'}
+                    </span>
+                    {dataSaver ? <span className="rounded-full bg-white/15 px-2 py-0.5">Hemat data</span> : null}
                   </>
                 )}
               </div>
@@ -834,6 +864,8 @@ export function CallRoom() {
           sharing={sharing}
           fullscreen={fullscreen}
           mirror={mirror && facing === 'user'}
+          dataSaver={dataSaver}
+          onToggleDataSaver={toggleDataSaver}
           onToggleMic={handleToggleMic}
           onToggleCam={handleToggleCam}
           onToggleScreenShare={handleToggleScreenShare}
@@ -844,10 +876,10 @@ export function CallRoom() {
           canSwitchCamera={canSwitchCamera}
           disabled={!joined || showFailed || showEnded}
         />
-        <button type="button" onClick={() => setShowEffects(!showEffects)} aria-label="Efek dan reaksi" aria-pressed={showEffects} title="Efek dan reaksi" className={cn('flex size-11 shrink-0 items-center justify-center rounded-full bg-black/55 text-white shadow-2xl shadow-black/40 ring-1 ring-white/10 backdrop-blur-2xl transition hover:bg-black/70 sm:size-12', showEffects && 'bg-white text-black hover:bg-white/90')}>
+        <button type="button" onClick={() => setShowEffects(!showEffects)} aria-label="Efek dan reaksi" aria-pressed={showEffects} title="Efek dan reaksi" className={cn('vox-press flex size-11 shrink-0 items-center justify-center rounded-full bg-black/55 text-white shadow-2xl shadow-black/40 ring-1 ring-white/10 backdrop-blur-2xl transition hover:bg-black/70 sm:size-12', showEffects && 'bg-white text-black hover:bg-white/90')}>
           <Sparkles className="size-5" />
         </button>
-        <button type="button" onClick={togglePiP} aria-label={pipActive ? 'Keluar dari Picture-in-Picture' : 'Picture-in-Picture'} aria-pressed={pipActive} title="Picture-in-Picture" className={cn('flex size-11 shrink-0 items-center justify-center rounded-full bg-black/55 text-white shadow-2xl shadow-black/40 ring-1 ring-white/10 backdrop-blur-2xl transition hover:bg-black/70 sm:size-12', pipActive && 'bg-white text-black hover:bg-white/90')}>
+        <button type="button" onClick={togglePiP} aria-label={pipActive ? 'Keluar dari Picture-in-Picture' : 'Picture-in-Picture'} aria-pressed={pipActive} title="Picture-in-Picture" className={cn('vox-press flex size-11 shrink-0 items-center justify-center rounded-full bg-black/55 text-white shadow-2xl shadow-black/40 ring-1 ring-white/10 backdrop-blur-2xl transition hover:bg-black/70 sm:size-12', pipActive && 'bg-white text-black hover:bg-white/90')}>
           <Minimize2 className="size-5" />
         </button>
         <button type="button" onClick={() => setChatOpen(!chatOpen)} aria-label="Chat terenkripsi" aria-pressed={chatOpen} title="Chat terenkripsi" className={cn('relative flex size-11 shrink-0 items-center justify-center rounded-full bg-black/55 text-white shadow-2xl shadow-black/40 ring-1 ring-white/10 backdrop-blur-2xl transition hover:bg-black/70 sm:size-12', chatOpen && 'bg-white text-black hover:bg-white/90')}>

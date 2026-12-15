@@ -2,7 +2,7 @@
 name = "vucall-crypto"
 version = "0.1.0"
 edition = "2021"
-description = "VuCall end-to-end encryption core: X25519 identity, X3DH-lite message encryption, Argon2id passphrase backup. Raw C ABI for WASM, no wasm-bindgen."
+description = "VuCall Rust core: E2EE crypto, vox-engine motion, signaling/chat/queue decisions, adaptive call quality. Raw C ABI for WASM, no wasm-bindgen."
 license = "MIT"
 
 [lib]
@@ -30,7 +30,7 @@ argon2 = { version = "0.5", default-features = false, features = ["alloc"] }
 getrandom = "0.3"
 
 [profile.release]
-opt-level = 3
+opt-level = "z"
 lto = true
 codegen-units = 1
 panic = "abort"
