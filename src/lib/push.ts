@@ -45,6 +45,9 @@ export async function registerServiceWorker(): Promise<ServiceWorkerRegistration
   try {
     return await navigator.serviceWorker.register(`${basePath()}/sw.js`, {
       scope: `${basePath()}/`,
+      // Selalu periksa sw.js segar agar update terdeteksi; aktivasi tetap
+      // menunggu persetujuan pengguna (lihat pwa-bootstrap).
+      updateViaCache: 'none',
     })
   } catch {
     return null
@@ -70,7 +73,12 @@ export async function pushState(token: string): Promise<PushState> {
   if (Notification.permission === 'denied') return 'denied'
   const registration = await registerServiceWorker()
   const existing = await registration?.pushManager.getSubscription().catch(() => null)
-  if (existing) return 'subscribed'
+  if (existing) {
+    // Sinkronkan ke server: endpoint bisa berotasi (pushsubscriptionchange)
+    // atau hilang di server; UI tidak boleh mengaku aktif tanpa itu.
+    await apiExtras.savePushSubscription(token, existing.toJSON()).catch(() => {})
+    return 'subscribed'
+  }
   try {
     const config = await apiExtras.pushConfig(token)
     if (!config.configured || !config.publicKey) return 'not-configured'
@@ -92,6 +100,20 @@ export async function enablePushNotifications(token: string): Promise<PushState>
   if (!registration) return 'unsupported'
   await navigator.serviceWorker.ready
   let subscription = await registration.pushManager.getSubscription()
+  if (subscription) {
+    // Subscription lama dengan kunci VAPID berbeda membuat subscribe()
+    // melempar InvalidStateError; ganti bila kuncinya tidak sama.
+    const currentKey = subscription.options.applicationServerKey
+    const wanted = urlBase64ToUint8Array(config.publicKey)
+    const sameKey =
+      currentKey !== null &&
+      currentKey.byteLength === wanted.byteLength &&
+      new Uint8Array(currentKey).every((byte, i) => byte === wanted[i])
+    if (!sameKey) {
+      await subscription.unsubscribe().catch(() => false)
+      subscription = null
+    }
+  }
   if (!subscription) {
     subscription = await registration.pushManager.subscribe({
       userVisibleOnly: true,
@@ -106,10 +128,39 @@ export async function disablePushNotifications(token: string): Promise<PushState
   const registration = await registerServiceWorker()
   const subscription = await registration?.pushManager.getSubscription().catch(() => null)
   if (subscription) {
+    // Hapus di server dulu; bila gagal, subscription lokal tetap dicabut
+    // dan server membersihkan endpoint mati saat push berikutnya gagal.
     await apiExtras.deletePushSubscription(token, subscription.endpoint).catch(() => {})
-    await subscription.unsubscribe().catch(() => false)
+    const removed = await subscription.unsubscribe().catch(() => false)
+    if (!removed) {
+      throw new Error('Browser gagal mencabut subscription notifikasi. Coba lagi.')
+    }
   }
   return 'unsubscribed'
+}
+
+/** Prompt instalasi PWA (Android/Chrome) yang ditangkap pwa-bootstrap. */
+type InstallPromptEvent = Event & {
+  prompt: () => Promise<void>
+  userChoice: Promise<{ outcome: 'accepted' | 'dismissed' }>
+}
+
+export function canInstallPwa(): boolean {
+  if (typeof window === 'undefined' || isStandalonePwa()) return false
+  return Boolean(
+    (window as unknown as { __vucallInstallPrompt?: InstallPromptEvent })
+      .__vucallInstallPrompt,
+  )
+}
+
+export async function promptInstallPwa(): Promise<boolean> {
+  const holder = window as unknown as { __vucallInstallPrompt?: InstallPromptEvent }
+  const event = holder.__vucallInstallPrompt
+  if (!event) return false
+  holder.__vucallInstallPrompt = undefined
+  await event.prompt()
+  const choice = await event.userChoice.catch(() => ({ outcome: 'dismissed' as const }))
+  return choice.outcome === 'accepted'
 }
 
 /** Kompres foto profil di client: crop tengah, maks 256x256, JPEG kecil. */
