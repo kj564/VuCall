@@ -1,0 +1,10 @@
+/* Utilitas Tailwind untuk chunk lazy (thread/panel/pengaturan/call/toast).
+   CSS initial hanya memuat utilitas shell Chats; file ini dimuat bersama
+   chunk lazy pertama yang membutuhkannya, bukan pada paint pertama. */
+@reference "./globals.css";
+@import "tailwindcss/utilities.css" layer(utilities) source(none);
+@source "../components";
+@source "../hooks";
+@source not "../components/vc/messenger-app.tsx";
+@source not "../components/vc/messenger-ui.tsx";
+@source not "../components/vc/lobby.tsx";

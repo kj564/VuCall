@@ -37,7 +37,30 @@ export type StoredMessage = {
   /** Base64 E2EE envelope produced by the Rust/WASM crypto core. */
   envelope: string
   createdAt: number
+  /** Perangkat penerima sudah menerima; belum tentu dibaca. */
   deliveredAt: number | null
+  /** Penerima sudah membaca (thread dibuka). Null pada backend lama. */
+  readAt?: number | null
+  /** Kunci idempotency pengirim; null untuk pesan/client lama. */
+  clientMessageId?: string | null
+}
+
+/** Metadata cursor pagination thread; cursor diperlakukan opaque. */
+export type MessagePage = {
+  limit: number
+  hasMoreOlder: boolean
+  hasMoreNewer: boolean
+  /** Pakai sebagai `before` untuk memuat halaman lebih lama. */
+  olderCursor: string | null
+  /** Pakai sebagai `after` untuk sinkron inkremental berikutnya. */
+  newerCursor: string | null
+}
+
+export type ListMessagesOptions = {
+  since?: number
+  before?: string
+  after?: string
+  limit?: number
 }
 
 export type ConversationSummary = {
@@ -65,11 +88,46 @@ export type CallRecord = {
 
 export class ApiError extends Error {
   readonly status: number
-  constructor(status: number, message: string) {
+  /** Kode error mentah dari server (mis. invalid_credentials), bila ada. */
+  readonly code: string | null
+  constructor(status: number, message: string, code: string | null = null) {
     super(message)
     this.name = 'ApiError'
     this.status = status
+    this.code = code
   }
+}
+
+/** Pesan jujur berbahasa Indonesia untuk kode error server yang dikenal. */
+const ERROR_MESSAGES: Record<string, string> = {
+  invalid_credentials: 'Email atau kata sandi salah.',
+  invalid_credentials_format: 'Format email/kata sandi tidak valid (kata sandi min. 8 karakter).',
+  email_taken: 'Email sudah terdaftar. Masuk dengan akun itu atau pakai email lain.',
+  invalid_email: 'Format email tidak valid.',
+  invalid_password: 'Kata sandi harus 8–128 karakter.',
+  invalid_display_name: 'Nama tampilan tidak valid.',
+  unauthorized: 'Sesi berakhir. Masuk kembali.',
+  rate_limited: 'Terlalu banyak percobaan. Tunggu sebentar lalu coba lagi.',
+  user_not_found: 'Pengguna tidak ditemukan.',
+  cannot_message_self: 'Tidak bisa mengirim pesan ke diri sendiri.',
+  envelope_too_large: 'Pesan terlalu besar untuk dikirim.',
+  idempotency_conflict: 'Pesan antrean bentrok dengan pesan lain. Salin teksnya lalu kirim ulang.',
+  push_not_configured: 'Notifikasi push belum dikonfigurasi di server.',
+  no_push_subscription: 'Belum ada perangkat yang berlangganan notifikasi push.',
+  attachment_storage_not_configured: 'Penyimpanan lampiran belum dikonfigurasi di server.',
+  attachment_too_large: 'Lampiran terlalu besar (maks. 25 MiB).',
+  internal_error: 'Server VuCall bermasalah. Coba lagi sebentar lagi.',
+}
+
+let unauthorizedHandler: (() => void) | null = null
+
+/**
+ * Daftarkan reaksi global saat request ber-token dijawab 401 (sesi
+ * kedaluwarsa/dicabut) agar UI tidak terjebak keadaan "login" palsu.
+ * Dipasang auth.ts; request login/register tanpa token tidak memicunya.
+ */
+export function setUnauthorizedHandler(handler: (() => void) | null) {
+  unauthorizedHandler = handler
 }
 
 export async function apiRequest<T>(
@@ -91,18 +149,26 @@ export async function apiRequest<T>(
     throw new ApiError(0, 'Tidak dapat menjangkau server VuCall. Periksa koneksi internet.')
   }
   const data = (await res.json().catch(() => ({}))) as { error?: string } & T
-  if (!res.ok) throw new ApiError(res.status, data.error || `Server error ${res.status}`)
+  if (!res.ok) {
+    const code = typeof data.error === 'string' ? data.error : null
+    if (res.status === 401 && options.token) unauthorizedHandler?.()
+    throw new ApiError(
+      res.status,
+      (code && ERROR_MESSAGES[code]) || code || `Server error ${res.status}`,
+      code,
+    )
+  }
   return data
 }
 
 export const api = {
   register: (email: string, password: string, displayName: string) =>
-    apiRequest<{ token: string; user: ApiUser }>('/api/auth/register', {
+    apiRequest<{ token: string; sessionExpiresAt?: number; user: ApiUser }>('/api/auth/register', {
       method: 'POST',
       body: { email, password, displayName },
     }),
   login: (email: string, password: string) =>
-    apiRequest<{ token: string; user: ApiUser }>('/api/auth/login', {
+    apiRequest<{ token: string; sessionExpiresAt?: number; user: ApiUser }>('/api/auth/login', {
       method: 'POST',
       body: { email, password },
     }),
@@ -110,56 +176,67 @@ export const api = {
   me: (token: string) => apiRequest<{ user: ApiUser }>('/api/me', { token }),
   putIdentityKey: (token: string, publicKey: string) =>
     apiRequest('/api/me/identity-key', { method: 'PUT', token, body: { publicKey } }),
-  searchUsers: (token: string, q: string) =>
-    apiRequest<{ users: ApiUser[] }>(`/api/users/search?q=${encodeURIComponent(q)}`, { token }),
-  getUser: (token: string, id: string) =>
-    apiRequest<{ user: ApiUser }>(`/api/users/${encodeURIComponent(id)}`, { token }),
-  listContacts: (token: string) => apiRequest<{ contacts: ApiUser[] }>('/api/contacts', { token }),
-  addContact: (token: string, contactId: string) =>
-    apiRequest('/api/contacts', { method: 'POST', token, body: { contactId } }),
-  removeContact: (token: string, contactId: string) =>
-    apiRequest(`/api/contacts/${encodeURIComponent(contactId)}`, { method: 'DELETE', token }),
-  sendMessage: (token: string, recipientId: string, envelope: string) =>
-    apiRequest<{ id: string; createdAt: number; message: StoredMessage }>('/api/messages', {
+  /**
+   * Kirim pesan ciphertext. clientMessageId WAJIB stabil per pesan
+   * antrean keluar (sama persis pada setiap retry) agar server
+   * mendeduplikasi retry dan mengembalikan pesan asli
+   * (deduplicated=true), bukan membuat salinan.
+   */
+  sendMessage: (token: string, recipientId: string, envelope: string, clientMessageId?: string) =>
+    apiRequest<{
+      id: string
+      createdAt: number
+      deduplicated?: boolean
+      message: StoredMessage
+    }>('/api/messages', {
       method: 'POST',
       token,
-      body: { recipientId, envelope },
+      body: { recipientId, envelope, ...(clientMessageId ? { clientMessageId } : {}) },
     }),
-  listMessages: (token: string, withId: string, since = 0) =>
-    apiRequest<{ messages: StoredMessage[] }>(
-      `/api/messages?with=${encodeURIComponent(withId)}&since=${since}`,
+  /**
+   * Satu halaman thread, urut naik. Tanpa opsi = halaman terbaru;
+   * {after} = sinkron inkremental; {before} = muat lebih lama;
+   * {since} legacy. Angka sebagai argumen ketiga = since (kompat lama).
+   * Ikuti page.hasMoreNewer/hasMoreOlder + cursor agar pesan melewati
+   * satu halaman (200) tidak hilang.
+   */
+  listMessages: (token: string, withId: string, options: number | ListMessagesOptions = {}) => {
+    const opts: ListMessagesOptions = typeof options === 'number' ? { since: options } : options
+    const params = new URLSearchParams({ with: withId })
+    if (opts.since !== undefined) params.set('since', String(opts.since))
+    if (opts.before) params.set('before', opts.before)
+    if (opts.after) params.set('after', opts.after)
+    if (opts.limit !== undefined) params.set('limit', String(opts.limit))
+    return apiRequest<{ messages: StoredMessage[]; page?: MessagePage }>(
+      `/api/messages?${params.toString()}`,
       { token },
-    ),
-  ackMessages: (token: string, ids: string[]) =>
-    apiRequest('/api/messages/ack', { method: 'POST', token, body: { ids } }),
+    )
+  },
+  /**
+   * Ack penerima. kind='read' (thread dibuka) mengisi readAt+deliveredAt;
+   * kind='delivered' hanya deliveredAt dan pesan tetap unread.
+   * Di-chunk 200 id per request sesuai batas server.
+   */
+  ackMessages: async (token: string, ids: string[], kind: 'delivered' | 'read' = 'read') => {
+    let updated = 0
+    for (let i = 0; i < ids.length; i += 200) {
+      const res = await apiRequest<{ ok: true; kind: string; updated: number }>(
+        '/api/messages/ack',
+        { method: 'POST', token, body: { ids: ids.slice(i, i + 200), kind } },
+      )
+      updated += res.updated
+    }
+    return { ok: true as const, kind, updated }
+  },
+  /** Tandai semua pesan masuk dari peer ini delivered (bukan read). */
+  markDelivered: (token: string, peerIds: string[]) =>
+    apiRequest<{ ok: true; updated: number }>('/api/messages/delivered', {
+      method: 'POST',
+      token,
+      body: { peerIds },
+    }),
   listConversations: (token: string) =>
     apiRequest<{ conversations: ConversationSummary[] }>('/api/conversations', { token }),
-  listConversationSettings: (token: string) =>
-    apiRequest<{ settings: ConversationSetting[] }>('/api/conversation-settings', { token }),
-  putConversationSetting: (
-    token: string,
-    peerId: string,
-    setting: { nickname: string | null; theme: string; quickEmoji: string },
-  ) =>
-    apiRequest<{ setting: ConversationSetting }>(
-      `/api/conversation-settings/${encodeURIComponent(peerId)}`,
-      { method: 'PUT', token, body: setting },
-    ),
-  presence: (token: string) =>
-    apiRequest<{ ok: true; lastSeenAt: number }>('/api/presence', { method: 'POST', token }),
-  listCalls: (token: string) => apiRequest<{ calls: CallRecord[] }>('/api/calls', { token }),
-  createCall: (token: string, calleeId: string, mode: CallMode) =>
-    apiRequest<{ call: CallRecord }>('/api/calls', {
-      method: 'POST',
-      token,
-      body: { calleeId, mode },
-    }),
-  updateCall: (token: string, callId: string, status: CallStatus) =>
-    apiRequest<{ call: CallRecord }>(`/api/calls/${encodeURIComponent(callId)}`, {
-      method: 'PATCH',
-      token,
-      body: { status },
-    }),
 }
 
 /** URL foto profil publik dengan cache-buster versi avatar. */

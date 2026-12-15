@@ -1,5 +1,7 @@
 'use client'
 
+import '@/app/lazy.css'
+
 import * as React from 'react'
 import { X } from 'lucide-react'
 

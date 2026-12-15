@@ -15,6 +15,7 @@ const nextConfig: NextConfig = {
     unoptimized: true,
   },
   reactStrictMode: false,
+  compiler: { removeConsole: { exclude: ['error'] } },
 };
 
 export default nextConfig;

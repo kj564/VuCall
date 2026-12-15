@@ -26,7 +26,7 @@ Browser (GitHub Pages, statis)
 
 - **Worker** (`src/index.ts`) — API JSON + CORS, verifikasi token sesi,
   pintu masuk WebSocket.
-- **D1** (`migrations/0001_init.sql` s.d. `0004_attachments.sql`) — `users`
+- **D1** (`migrations/0001_init.sql` s.d. `0005_data_correctness.sql`) — `users`
   (termasuk `last_seen_at`, foto profil kecil terkompresi), `sessions`,
   `contacts`, `messages`, `calls`, `conversation_settings` personal
   (nickname/tema/emoji cepat), `push_subscriptions`, dan `attachments`
@@ -46,8 +46,8 @@ HTTP yang sesuai (400 validasi, 401 belum login, 404 tidak ditemukan,
 
 | Method | Path | Auth | Keterangan |
 |---|---|---|---|
-| POST | `/api/auth/register` | – | `{email, password, displayName}` → `201 {token, user}` |
-| POST | `/api/auth/login` | – | `{email, password}` → `{token, user}` |
+| POST | `/api/auth/register` | – | `{email, password, displayName}` → `201 {token, sessionExpiresAt, user}` |
+| POST | `/api/auth/login` | – | `{email, password}` → `{token, sessionExpiresAt, user}` |
 | POST | `/api/auth/logout` | Bearer | Cabut token sesi ini |
 | GET | `/api/me` | Bearer | `{user}` |
 | PUT | `/api/me/identity-key` | Bearer | `{publicKey}` base64 tepat 32 byte |
@@ -55,9 +55,10 @@ HTTP yang sesuai (400 validasi, 401 belum login, 404 tidak ditemukan,
 | POST | `/api/contacts` | Bearer | `{contactId}` — timbal balik: kedua pihak saling jadi kontak (idempotent) |
 | GET | `/api/contacts` | Bearer | Kontak + `identityPublicKey` + `lastSeenAt` mereka |
 | DELETE | `/api/contacts/:id` | Bearer | `{ok, removed}` — hanya menghapus sisi pemanggil |
-| POST | `/api/messages` | Bearer | `{recipientId, envelope}` — envelope string ciphertext ≤ 64 KiB → `201 {id, createdAt, message}` |
-| GET | `/api/messages?with=<userId>&since=<epoch-ms>` | Bearer | Pesan dua arah, `created_at > since`, terurut naik, maks 200 |
-| POST | `/api/messages/ack` | Bearer | `{ids: [...]}` (maks 200) → tandai `delivered_at` |
+| POST | `/api/messages` | Bearer | `{recipientId, envelope, clientMessageId?}` — envelope ciphertext ≤ 64 KiB → `201 {id, createdAt, deduplicated, message}`. `clientMessageId` stabil per pesan antrean: retry kunci sama → `200` pesan asli (`deduplicated: true`), kunci sama penerima lain → `409 idempotency_conflict` |
+| GET | `/api/messages?with=<userId>` | Bearer | Satu halaman thread terurut naik `(created_at, id)`, `limit` 1–200 (default 200). Tanpa cursor = halaman **terbaru**; `after=<cursor>` sinkron inkremental; `before=<cursor>` muat lebih lama; `since=<epoch-ms>` legacy. Respons `{messages, page: {limit, hasMoreOlder, hasMoreNewer, olderCursor, newerCursor}}` — ikuti cursor agar pesan melewati satu halaman tidak hilang |
+| POST | `/api/messages/ack` | Bearer | `{ids: [...], kind?: "delivered" \| "read"}` (maks 200 id). `delivered` = perangkat penerima menerima (tetap unread); `read` = thread dibuka (mengisi `read_at` + `delivered_at`). Tanpa `kind` = `read` (semantik client lama) |
+| POST | `/api/messages/delivered` | Bearer | `{peerIds: [...]}` (maks 100) → tandai semua pesan masuk dari peer itu `delivered_at` (bukan read), untuk sinkron inbox |
 | POST | `/api/presence` | Bearer | Heartbeat: `last_seen_at = now` → `{ok, lastSeenAt}` |
 | GET | `/api/conversations` | Bearer | `{conversations: [{user, latestMessage, unreadCount, lastMessageAt}]}` — kontak ∪ lawan pesan, terbaru dulu, maks 500 |
 | POST | `/api/calls` | Bearer | `{calleeId, mode: "audio"\|"video"}` → `201 {call}` status `ringing` |
@@ -85,7 +86,10 @@ status, createdAt, answeredAt, endedAt, direction, peer}`;
 `answeredAt`/`endedAt` selalu diisi server. Di `conversations`,
 `latestMessage` adalah pesan terakhir dua arah (envelope tetap ciphertext,
 preview didekripsi client) atau `null`, dan `unreadCount` = pesan masuk
-yang belum di-ack (`delivered_at IS NULL`).
+yang belum **dibaca** (`read_at IS NULL`; delivered saja tidak mengurangi
+unread). Pesan (`message`/`latestMessage`/daftar) berbentuk
+`{id, senderId, recipientId, envelope, createdAt, deliveredAt, readAt,
+clientMessageId}`. Event inbox realtime membedakan `delivered` dan `read`.
 
 ### Protokol WebSocket
 
@@ -142,9 +146,14 @@ maks 256 KiB (SDP bisa besar); tipe tak dikenal ditolak dengan
   (`kdf_iterations`) agar bisa dinaikkan. Login email-tak-dikenal tetap
   menjalankan PBKDF2 dummy agar timing tidak membocorkan keberadaan email.
   - ⚠️ **Trade-off CPU**: Workers Free plan membatasi CPU ±10 ms/request,
-    sedangkan PBKDF2 100k iterasi umumnya butuh puluhan ms. Di free tier
-    register/login **berisiko kena limit CPU** (belum terukur di Cloudflare
-    asli; tes lokal Miniflare tidak menerapkan limit ini). Pilihan:
+    sedangkan PBKDF2 100k iterasi umumnya butuh puluhan ms. Pengukuran
+    15 Des 2026 terhadap backend live (free tier, dari VM, termasuk
+    latensi jaringan): 2× register berhasil 1.142–1.291 ms wall,
+    3× login berhasil 752–799 ms, 1× login salah 345 ms — tidak ada
+    error limit CPU. Waktu CPU murni tidak teramati dari client dan
+    Miniflare lokal tidak menerapkan limit ini, jadi ini bukti empiris
+    "login bekerja di free tier", bukan jaminan limit tidak pernah
+    kena. Pilihan bila kelak mengganggu:
     Workers Paid (US$5/bln, CPU jauh lebih longgar — sekaligus menaikkan
     iterasi ke rekomendasi OWASP 600k), atau menurunkan iterasi dengan
     konsekuensi hash lebih lemah. Angka 100k dipertahankan sebagai lantai

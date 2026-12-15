@@ -46,14 +46,9 @@ import {
   encodeChatPayload,
   formatConversationTime,
   isOnline,
-  loadChatHistory,
   localMessageFromPayload,
-  mergeChatHistory,
   parseChatPayload,
   payloadPreview,
-  removeLocalMessage,
-  saveChatHistory,
-  upsertLocalMessage,
   type ChatHistory,
   type ChatPayload,
   type LocalMessage,
@@ -131,27 +126,49 @@ export function MessengerApp() {
   const typingTimeoutRef = React.useRef<ReturnType<typeof setTimeout> | null>(null)
   const historyHydratedRef = React.useRef(false)
   const refreshDataRef = React.useRef<() => Promise<void>>(async () => {})
-  const syncThreadRef = React.useRef<(contact: ApiUser) => Promise<void>>(async () => {})
+  const syncThreadRef = React.useRef<
+    (contact: ApiUser, forceLatest?: boolean) => Promise<void>
+  >(async () => {})
   const activeIdRef = React.useRef<string | null>(null)
   const contactsRefForInbox = React.useRef<ApiUser[]>([])
   const conversationsRefForInbox = React.useRef<ConversationSummary[]>([])
 
+  const ownerId = user?.id ?? null
+  const ownerIdRef = React.useRef<string | null>(null)
+  ownerIdRef.current = ownerId
+  const previousOwnerRef = React.useRef<string | null>(null)
+  // Cursor sinkron per thread (lihat syncThread); dibersihkan ganti akun.
+  const threadSyncRef = React.useRef(
+    new Map<
+      string,
+      {
+        cursor: string | null
+        olderLoaded: boolean
+        olderCursor: string | null
+        hasMoreOlder: boolean
+      }
+    >(),
+  )
+  const [hasMoreOlderByPeer, setHasMoreOlderByPeer] = React.useState<Record<string, boolean>>({})
+  // Modul riwayat lokal + endpoint sekunder hanya dibutuhkan setelah akun
+  // diketahui; memuatnya dinamis menjaga shell Chats initial tetap ringan.
+  const historyModuleRef = React.useRef<typeof import('@/lib/chat-history') | null>(null)
+  const loadHistoryModule = React.useCallback(async () => {
+    if (!historyModuleRef.current) {
+      historyModuleRef.current = await import('@/lib/chat-history')
+    }
+    return historyModuleRef.current
+  }, [])
+  const apiExtrasRef = React.useRef<typeof import('@/lib/api-extras') | null>(null)
+  const loadApiExtras = React.useCallback(async () => {
+    if (!apiExtrasRef.current) {
+      apiExtrasRef.current = await import('@/lib/api-extras')
+    }
+    return apiExtrasRef.current.apiExtras
+  }, [])
+
   React.useEffect(() => {
     void init()
-    const localHistory = loadChatHistory()
-    setHistory(localHistory)
-    void import('@/lib/history-db')
-      .then(async ({ loadHistoryFromIndexedDb, saveHistoryToIndexedDb }) => {
-        const indexedHistory = await loadHistoryFromIndexedDb()
-        const merged = mergeChatHistory(indexedHistory, localHistory)
-        historyHydratedRef.current = true
-        setHistory((previous) => mergeChatHistory(merged, previous))
-        saveChatHistory(merged)
-        await saveHistoryToIndexedDb(merged)
-      })
-      .catch(() => {
-        historyHydratedRef.current = true
-      })
     const params = new URLSearchParams(window.location.search)
     const chat = params.get('chat')
     const requestedTab = params.get('tab')
@@ -161,13 +178,66 @@ export function MessengerApp() {
     }
   }, [init])
 
-  const saveHistory = React.useCallback((next: ChatHistory) => {
-    saveChatHistory(next)
-    if (!historyHydratedRef.current) return
-    void import('@/lib/history-db')
-      .then(({ saveHistoryToIndexedDb }) => saveHistoryToIndexedDb(next))
-      .catch(() => {})
-  }, [])
+  // Riwayat lokal hanya milik akun yang sedang masuk. Ganti akun/logout
+  // membersihkan seluruh state percakapan dari layar dan memuat riwayat
+  // ter-scope akun baru; riwayat akun lama tetap tersimpan ter-scope
+  // untuknya, tidak ditampilkan/dicampur ke akun lain.
+  React.useEffect(() => {
+    const previousOwner = previousOwnerRef.current
+    previousOwnerRef.current = ownerId
+    if (previousOwner && previousOwner !== ownerId) {
+      setHistory({})
+      setPreviews({})
+      setConversations([])
+      setContacts([])
+      setCalls([])
+      setSettingsByPeer({})
+      setActiveId(null)
+      previewCacheRef.current.clear()
+      threadSyncRef.current.clear()
+      setHasMoreOlderByPeer({})
+      historyHydratedRef.current = false
+    }
+    if (!ownerId) return
+    let cancelled = false
+    void (async () => {
+      const historyModule = await loadHistoryModule()
+      if (cancelled || ownerIdRef.current !== ownerId) return
+      const localHistory = historyModule.loadChatHistory(ownerId)
+      setHistory(localHistory)
+      try {
+        const { loadHistoryFromIndexedDb, saveHistoryToIndexedDb } =
+          await import('@/lib/history-db')
+        const indexedHistory = await loadHistoryFromIndexedDb(ownerId)
+        if (cancelled || ownerIdRef.current !== ownerId) return
+        const merged = historyModule.mergeChatHistory(indexedHistory, localHistory)
+        historyHydratedRef.current = true
+        setHistory((previous) => historyModule.mergeChatHistory(merged, previous))
+        historyModule.saveChatHistory(ownerId, merged)
+        await saveHistoryToIndexedDb(ownerId, merged)
+      } catch {
+        if (!cancelled && ownerIdRef.current === ownerId) historyHydratedRef.current = true
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [loadHistoryModule, ownerId])
+
+  const saveHistory = React.useCallback(
+    (next: ChatHistory) => {
+      const owner = ownerIdRef.current
+      if (!owner) return
+      void loadHistoryModule()
+        .then(({ saveChatHistory }) => saveChatHistory(owner, next))
+        .catch(() => {})
+      if (!historyHydratedRef.current) return
+      void import('@/lib/history-db')
+        .then(({ saveHistoryToIndexedDb }) => saveHistoryToIndexedDb(owner, next))
+        .catch(() => {})
+    },
+    [loadHistoryModule],
+  )
 
   const persistHistory = React.useCallback(
     (next: ChatHistory) => {
@@ -178,14 +248,15 @@ export function MessengerApp() {
   )
 
   const addLocalMessage = React.useCallback(
-    (contactId: string, message: LocalMessage) => {
+    async (contactId: string, message: LocalMessage) => {
+      const { upsertLocalMessage } = await loadHistoryModule()
       setHistory((previous) => {
         const next = upsertLocalMessage(previous, contactId, message)
         saveHistory(next)
         return next
       })
     },
-    [saveHistory],
+    [loadHistoryModule, saveHistory],
   )
 
   const decryptEnvelope = React.useCallback(
@@ -208,12 +279,16 @@ export function MessengerApp() {
     if (!token || !user) return
     setLoading(true)
     try {
+      const [apiExtras, historyModule] = await Promise.all([
+        loadApiExtras(),
+        loadHistoryModule(),
+      ])
       const [contactsResult, conversationsResult, callsResult, settingsResult] =
         await Promise.allSettled([
-          api.listContacts(token),
+          apiExtras.listContacts(token),
           api.listConversations(token),
-          api.listCalls(token),
-          api.listConversationSettings(token),
+          apiExtras.listCalls(token),
+          apiExtras.listConversationSettings(token),
         ])
 
       const nextContacts =
@@ -237,12 +312,12 @@ export function MessengerApp() {
       } else {
         // Compatibility while the new backend is rolling out: contacts plus
         // locally decrypted history still form a real conversation list.
-        const local = loadChatHistory()
+        const local = historyModule.loadChatHistory(user.id)
         const known = new Map(nextContacts.map((contact) => [contact.id, contact]))
         for (const contactId of Object.keys(local)) {
           if (!known.has(contactId)) {
             try {
-              const { user: peer } = await api.getUser(token, contactId)
+              const { user: peer } = await apiExtras.getUser(token, contactId)
               known.set(contactId, peer)
             } catch {
               // Ignore stale local conversations whose account is gone.
@@ -267,13 +342,26 @@ export function MessengerApp() {
       )
       setConversations(nextConversations)
       setError(null)
+      // Inbox tersinkron = perangkat penerima menerima pesan masuk itu
+      // (delivered), walau thread belum dibuka (tetap unread sampai read).
+      const undeliveredPeers = nextConversations
+        .filter(
+          (conversation) =>
+            conversation.latestMessage &&
+            conversation.latestMessage.recipientId === user.id &&
+            !conversation.latestMessage.deliveredAt,
+        )
+        .map((conversation) => conversation.user.id)
+      if (undeliveredPeers.length) {
+        void api.markDelivered(token, undeliveredPeers).catch(() => {})
+      }
 
       const nextPreviews: Record<string, string> = {}
       await Promise.all(
         nextConversations.map(async (conversation) => {
           const latest = conversation.latestMessage
           if (!latest) {
-            const localLatest = loadChatHistory()[conversation.user.id]?.at(-1)
+            const localLatest = historyModule.loadChatHistory(user.id)[conversation.user.id]?.at(-1)
             nextPreviews[conversation.user.id] = localLatest
               ? `${localLatest.from === 'me' ? 'Kamu: ' : ''}${localLatest.text}`
               : 'Mulai percakapan terenkripsi'
@@ -302,7 +390,7 @@ export function MessengerApp() {
     } finally {
       setLoading(false)
     }
-  }, [decryptEnvelope, token, user])
+  }, [decryptEnvelope, loadApiExtras, loadHistoryModule, token, user])
 
   React.useEffect(() => {
     if (!token || !user) return
@@ -315,11 +403,14 @@ export function MessengerApp() {
 
   React.useEffect(() => {
     if (!token || !user) return
-    const beat = () => void api.presence(token).catch(() => {})
+    const beat = () =>
+      void loadApiExtras()
+        .then((apiExtras) => apiExtras.presence(token))
+        .catch(() => {})
     beat()
     const timer = setInterval(beat, 30_000)
     return () => clearInterval(timer)
-  }, [token, user])
+  }, [loadApiExtras, token, user])
 
   const activeContact = React.useMemo(() => {
     if (!activeId) return null
@@ -330,32 +421,48 @@ export function MessengerApp() {
     )
   }, [activeId, contacts, conversations])
 
-  const syncThread = React.useCallback(
-    async (contact: ApiUser) => {
-      if (!token || !user || !privateKey || !publicKey || !contact.identityPublicKey) return
-      const { messages } = await api.listMessages(token, contact.id)
-      const incomingIds: string[] = []
+  // Sinkron thread berbasis cursor: pertama kali halaman TERBARU +
+  // halaman lebih lama (terbatas 5 halaman/1000 pesan agar thread raksasa
+  // tidak mengunduh semuanya sekaligus; sisanya terjangkau cursor before
+  // untuk fitur muat-lebih-lama UI), berikutnya inkremental after=cursor
+  // mengikuti hasMoreNewer sampai habis sehingga pesan melewati satu
+  // halaman tidak hilang. forceLatest (event delivered/read) memuat ulang
+  // halaman terbaru agar tanda terima pesan sendiri ikut segar.
+  const mergeStoredMessages = React.useCallback(
+    async (
+      contact: ApiUser,
+      storedMessages: import('@/lib/api').StoredMessage[],
+      ackRead: boolean,
+    ): Promise<number> => {
+      if (!token || !user) return 0
+      const owner = user.id
+      const unreadIds: string[] = []
       const decrypted: LocalMessage[] = []
-      for (const stored of messages) {
+      for (const stored of storedMessages) {
         try {
           const payload = await decryptEnvelope(contact, stored.envelope)
           if (!payload) continue
-          decrypted.push(
-            localMessageFromPayload(
-              stored.id,
-              stored.senderId === user.id ? 'me' : 'peer',
-              payload,
-              stored.createdAt,
-              stored.deliveredAt,
-            ),
+          const local = localMessageFromPayload(
+            stored.id,
+            stored.senderId === user.id ? 'me' : 'peer',
+            payload,
+            stored.createdAt,
+            stored.deliveredAt,
+            stored.readAt ?? null,
           )
-          if (stored.recipientId === user.id && !stored.deliveredAt) incomingIds.push(stored.id)
+          if (stored.clientMessageId) local.clientMessageId = stored.clientMessageId
+          decrypted.push(local)
+          const unread =
+            stored.recipientId === user.id &&
+            (stored.readAt === undefined ? !stored.deliveredAt : !stored.readAt)
+          if (unread) unreadIds.push(stored.id)
         } catch {
           // Old identity key: keep the ciphertext inaccessible on this device.
         }
       }
-      // Merge into current state (never replace from a stale snapshot) so
-      // overlapping syncs/sends cannot drop a just-arrived message.
+      if (ownerIdRef.current !== owner) return 0
+      const { upsertLocalMessage } = await loadHistoryModule()
+      if (ownerIdRef.current !== owner) return 0
       setHistory((previous) => {
         let next = previous
         for (const message of decrypted) {
@@ -364,12 +471,83 @@ export function MessengerApp() {
         saveHistory(next)
         return next
       })
-      if (incomingIds.length) {
-        await api.ackMessages(token, incomingIds).catch(() => {})
+      if (ackRead && unreadIds.length) {
+        await api.ackMessages(token, unreadIds, 'read').catch(() => {})
         void refreshData()
       }
+      return decrypted.length
     },
-    [decryptEnvelope, privateKey, publicKey, refreshData, saveHistory, token, user],
+    [decryptEnvelope, loadHistoryModule, refreshData, saveHistory, token, user],
+  )
+
+  const syncThread = React.useCallback(
+    async (contact: ApiUser, forceLatest = false) => {
+      if (!token || !user || !privateKey || !publicKey || !contact.identityPublicKey) return
+      const owner = user.id
+      const state = threadSyncRef.current.get(contact.id)
+      const storedMessages: import('@/lib/api').StoredMessage[] = []
+      if (!state || forceLatest || !state.cursor) {
+        let page = await api.listMessages(token, contact.id, { limit: 200 })
+        storedMessages.push(...page.messages)
+        let olderLoaded = state?.olderLoaded ?? false
+        let olderCursor = page.page?.olderCursor ?? null
+        let hasMoreOlder = page.page?.hasMoreOlder ?? false
+        for (let i = 0; !olderLoaded && hasMoreOlder && olderCursor && i < 4; i++) {
+          page = await api.listMessages(token, contact.id, {
+            limit: 200,
+            before: olderCursor,
+          })
+          storedMessages.unshift(...page.messages)
+          olderCursor = page.page?.olderCursor ?? null
+          hasMoreOlder = page.page?.hasMoreOlder ?? false
+        }
+        if (!olderLoaded) olderLoaded = true
+        // Cursor harus menunjuk pesan TERBARU halaman pertama, bukan
+        // halaman lama terakhir yang dimuat di loop di atas.
+        const latest = storedMessages.at(-1)
+        threadSyncRef.current.set(contact.id, {
+          cursor: latest ? `${latest.createdAt}:${latest.id}` : (state?.cursor ?? null),
+          olderLoaded,
+          olderCursor,
+          hasMoreOlder,
+        })
+        setHasMoreOlderByPeer((previous) => ({ ...previous, [contact.id]: hasMoreOlder }))
+      } else {
+        let cursor: string | null = state.cursor
+        for (let i = 0; cursor && i < 10; i++) {
+          const page = await api.listMessages(token, contact.id, {
+            limit: 200,
+            after: cursor,
+          })
+          storedMessages.push(...page.messages)
+          cursor = page.page?.newerCursor ?? cursor
+          if (!page.page?.hasMoreNewer) break
+        }
+        threadSyncRef.current.set(contact.id, { ...state, cursor })
+      }
+      await mergeStoredMessages(contact, storedMessages, true)
+    },
+    [mergeStoredMessages, privateKey, publicKey, token, user],
+  )
+
+  const loadOlderMessages = React.useCallback(
+    async (contact: ApiUser): Promise<number> => {
+      if (!token || !user || !privateKey || !publicKey || !contact.identityPublicKey) return 0
+      const state = threadSyncRef.current.get(contact.id)
+      if (!state?.hasMoreOlder || !state.olderCursor) return 0
+      const page = await api.listMessages(token, contact.id, {
+        limit: 200,
+        before: state.olderCursor,
+      })
+      const olderCursor = page.page?.olderCursor ?? null
+      const hasMoreOlder = page.page?.hasMoreOlder ?? false
+      threadSyncRef.current.set(contact.id, { ...state, olderCursor, hasMoreOlder })
+      setHasMoreOlderByPeer((previous) => ({ ...previous, [contact.id]: hasMoreOlder }))
+      // Pesan lama yang baru dimuat tidak otomatis "dibaca" hanya karena
+      // pengguna menggulir; ack read tetap dari sinkron thread aktif.
+      return mergeStoredMessages(contact, page.messages, false)
+    },
+    [mergeStoredMessages, privateKey, publicKey, token, user],
   )
 
   const activeContactRef = React.useRef<ApiUser | null>(null)
@@ -452,11 +630,19 @@ export function MessengerApp() {
       signaling = new Signaling({
       onInboxEvent: (event) => {
         void refreshDataRef.current()
-        if (event.event === 'message' && event.peerId && event.peerId === activeIdRef.current) {
+        if (
+          (event.event === 'message' ||
+            event.event === 'delivered' ||
+            event.event === 'read') &&
+          event.peerId &&
+          event.peerId === activeIdRef.current
+        ) {
           const contact =
             conversationsRefForInbox.current.find((item) => item.user.id === event.peerId)?.user ??
             contactsRefForInbox.current.find((item) => item.id === event.peerId)
-          if (contact) void syncThreadRef.current(contact)
+          if (contact) {
+            void syncThreadRef.current(contact, event.event !== 'message')
+          }
         }
       },
       })
@@ -532,7 +718,8 @@ export function MessengerApp() {
       if (!token || !user) return
       let callId = ''
       try {
-        const { call } = await api.createCall(token, contact.id, mode)
+        const apiExtras = await loadApiExtras()
+        const { call } = await apiExtras.createCall(token, contact.id, mode)
         callId = call.id
       } catch {
         // Calling must not be blocked by history logging.
@@ -547,7 +734,7 @@ export function MessengerApp() {
       if (callId) params.set('callId', callId)
       navigate(`/?${params.toString()}`)
     },
-    [displayNameFor, token, user],
+    [displayNameFor, loadApiExtras, token, user],
   )
 
   const sendPayload = React.useCallback(
@@ -557,6 +744,10 @@ export function MessengerApp() {
       }
       const tempId = retryMessage?.id ?? `temp-${crypto.randomUUID()}`
       const clientKey = retryMessage?.clientKey || tempId
+      // Kunci idempotency stabil: retry pesan antrean yang sama memakai
+      // kunci yang sama persis, jadi server mendeduplikasi bila kiriman
+      // pertama sebenarnya sampai tetapi responsnya hilang.
+      const clientMessageId = retryMessage?.clientMessageId || tempId
       const attempts = retryMessage?.retryAttempts ?? 0
       const optimistic = localMessageFromPayload(
         tempId,
@@ -565,10 +756,12 @@ export function MessengerApp() {
         retryMessage?.ts ?? Date.now(),
       )
       optimistic.clientKey = clientKey
+      optimistic.clientMessageId = clientMessageId
       optimistic.status = 'sending'
       optimistic.retryPayload = payload
       optimistic.retryAttempts = attempts
-      addLocalMessage(contact.id, optimistic)
+      const historyModule = await loadHistoryModule()
+      await addLocalMessage(contact.id, optimistic)
       try {
         await ensureCrypto()
         const { encryptMessage, fromB64, toB64 } = await import('@/lib/crypto')
@@ -578,7 +771,7 @@ export function MessengerApp() {
           fromB64(contact.identityPublicKey),
           encodeChatPayload(payload),
         )
-        const result = await api.sendMessage(token, contact.id, toB64(envelope))
+        const result = await api.sendMessage(token, contact.id, toB64(envelope), clientMessageId)
         const stored = result.message ?? {
           id: result.id,
           senderId: user.id,
@@ -586,6 +779,8 @@ export function MessengerApp() {
           envelope: toB64(envelope),
           createdAt: result.createdAt,
           deliveredAt: null,
+          readAt: null,
+          clientMessageId,
         }
         const sent = localMessageFromPayload(
           stored.id,
@@ -593,11 +788,13 @@ export function MessengerApp() {
           payload,
           stored.createdAt,
           stored.deliveredAt,
+          stored.readAt ?? null,
         )
         sent.clientKey = clientKey
+        sent.clientMessageId = clientMessageId
         setHistory((previous) => {
-          const withoutTemp = removeLocalMessage(previous, contact.id, tempId)
-          const next = upsertLocalMessage(withoutTemp, contact.id, sent)
+          const withoutTemp = historyModule.removeLocalMessage(previous, contact.id, tempId)
+          const next = historyModule.upsertLocalMessage(withoutTemp, contact.id, sent)
           saveHistory(next)
           return next
         })
@@ -611,14 +808,14 @@ export function MessengerApp() {
         // bukan dihapus. Payload plaintext hanya tersimpan lokal perangkat.
         const failed = { ...optimistic, status: 'failed' as const, retryAttempts: attempts + 1 }
         setHistory((previous) => {
-          const next = upsertLocalMessage(previous, contact.id, failed)
+          const next = historyModule.upsertLocalMessage(previous, contact.id, failed)
           saveHistory(next)
           return next
         })
         throw err
       }
     },
-    [addLocalMessage, privateKey, publicKey, refreshData, saveHistory, token, user],
+    [addLocalMessage, loadHistoryModule, privateKey, publicKey, refreshData, saveHistory, token, user],
   )
 
   const retryMessage = React.useCallback(
@@ -680,11 +877,16 @@ export function MessengerApp() {
       setting: { nickname: string | null; theme: string; quickEmoji: string },
     ) => {
       if (!token) throw new Error('Sesi tidak ditemukan.')
-      const { setting: saved } = await api.putConversationSetting(token, contact.id, setting)
+      const apiExtras = await loadApiExtras()
+      const { setting: saved } = await apiExtras.putConversationSetting(
+        token,
+        contact.id,
+        setting,
+      )
       setSettingsByPeer((previous) => ({ ...previous, [contact.id]: saved }))
       return saved
     },
-    [token],
+    [loadApiExtras, token],
   )
 
   if (!ready) {
@@ -822,7 +1024,7 @@ export function MessengerApp() {
                     className="min-w-0 flex-1 bg-transparent text-[15px] text-white outline-none placeholder:text-white/55"
                   />
                   {query ? (
-                    <button type="button" aria-label="Bersihkan pencarian" onClick={() => setQuery('')}>
+                    <button type="button" aria-label="Bersihkan pencarian" onClick={() => setQuery('')} className="-m-1 flex size-10 shrink-0 items-center justify-center rounded-full">
                       <X className="size-4" aria-hidden="true" />
                     </button>
                   ) : null}
@@ -841,7 +1043,7 @@ export function MessengerApp() {
                       aria-pressed={filter === value}
                       onClick={() => setFilter(value)}
                       className={cn(
-                        'rounded-full px-3.5 py-1.5 text-sm font-medium transition',
+                        'vox-press min-h-10 rounded-full px-4 py-2 text-sm font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0084ff]',
                         filter === value
                           ? 'bg-[#263951] text-[#2d88ff]'
                           : 'bg-[#3a3b3c] text-white/85 hover:bg-[#4e4f50]',
@@ -869,6 +1071,7 @@ export function MessengerApp() {
                   <React.Suspense fallback={null}>
                     <MessageSearchResults
                       results={messageSearchResults}
+                      query={query}
                       displayNameFor={displayNameFor}
                       onOpen={openConversation}
                     />
@@ -881,6 +1084,7 @@ export function MessengerApp() {
                       <button
                         key={contact.id}
                         type="button"
+                        aria-label={`${displayNameFor(contact)}, aktif sekarang`}
                         onClick={() => openConversation(contact)}
                         className="vox-stagger-in flex w-16 shrink-0 flex-col items-center gap-1.5 rounded-2xl py-1 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0084ff]"
                         style={{ animationDelay: `${Math.min(index, 8) * 35}ms` }}
@@ -931,7 +1135,8 @@ export function MessengerApp() {
                             </span>
                             {unread ? (
                               <span className="flex min-w-5 shrink-0 items-center justify-center rounded-full bg-[#0084ff] px-1.5 py-0.5 text-[11px] font-bold text-white">
-                                {conversation.unreadCount > 99 ? '99+' : conversation.unreadCount}
+                                <span className="sr-only">{conversation.unreadCount} pesan belum dibaca</span>
+                                <span aria-hidden="true">{conversation.unreadCount > 99 ? '99+' : conversation.unreadCount}</span>
                               </span>
                             ) : null}
                           </span>
@@ -1037,6 +1242,8 @@ token={token}
                 onRetry={(message) => retryMessage(activeContact, message)}
                 onSettingChange={(setting) => updateConversationSetting(activeContact, setting)}
                 onTyping={sendTyping}
+                hasMoreOlder={Boolean(hasMoreOlderByPeer[activeContact.id])}
+                onLoadOlder={() => loadOlderMessages(activeContact)}
               />
             </React.Suspense>
           ) : (
@@ -1054,7 +1261,9 @@ token={token}
             displayName={displayNameFor(incomingCall.peer)}
             onDecline={() => {
               setDismissedCalls((previous) => new Set(previous).add(incomingCall.id))
-              void api.updateCall(token, incomingCall.id, 'declined').catch(() => {})
+              void loadApiExtras()
+                .then((apiExtras) => apiExtras.updateCall(token, incomingCall.id, 'declined'))
+                .catch(() => {})
             }}
             onAnswer={() => {
               const params = new URLSearchParams({
@@ -1164,7 +1373,7 @@ function MobileTab({
       aria-pressed={active}
       onClick={onClick}
       className={cn(
-        'vox-press relative flex flex-col items-center gap-0.5 rounded-xl py-1.5 text-[11px] font-medium transition',
+        'vox-press relative flex min-h-12 flex-col items-center justify-center gap-0.5 rounded-xl py-1.5 text-[11px] font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0084ff]',
         active ? 'text-[#2d88ff]' : 'text-white/55',
       )}
     >

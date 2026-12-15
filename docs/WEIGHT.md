@@ -141,3 +141,49 @@ Pengukuran prototipe `workers-rs` menunjukkan skeleton Rust saja
 ±6–11× lebih berat daripada backend TS penuh, tanpa keuntungan CPU pada
 beban D1/Durable Object/Web Push ini. Basis Rust VuCall adalah inti
 client WASM; mengganti backend hanya demi label Rust melanggar anggaran.
+
+## Hasil refine menyeluruh (branch `refine/all-features`)
+
+Static export Turbopack yang sama (`NEXT_PUBLIC_BASE_PATH=/VuCall`,
+API produksi), setelah refine data/auth, chat/media/profil,
+call/PWA/backup, dan integrasi koordinator:
+
+| Bagian | P1–P4 gzip | Refine gzip | Delta |
+|---|---:|---:|---:|
+| Initial modern | 152.030 | **148.590** | **−3.440 (−2,3%)** |
+| JS initial | 139.732 | 141.375 | +1.643 |
+| CSS initial | 9.957 | **5.155** | **−4.802** |
+| WASM inti lazy | 63.971 | 63.971 | 0 |
+| JS lazy | 64.915 | 80.971 | +16.056 |
+| CSS lazy | — | 6.784 | utilitas thread/panel/call/settings/toast |
+| Total deploy | 407.337 | 457.314 | fitur refine + duplikasi utilitas lazy |
+| Total tanpa `.map` | 367.322 | 417.299 | |
+
+Initial raw 515.294 byte; anggaran **150.000 gzip tercapai** dengan
+margin 1.410 byte. Kenaikan JS initial berasal dari kebenaran data/auth
+dan integrasi (cursor pagination, delivered/read, load-older, hapus
+reaksi, cleanup lampiran); itu dibayar lebih besar oleh CSS:
+
+- Theme Tailwind penuh + preflight diganti token minimal yang benar-benar
+  dipakai dan reset base kecil, dengan urutan layer eksplisit
+  (`theme, base, components, utilities`) agar reset tidak menimpa
+  utilitas.
+- CSS initial hanya memuat utilitas shell Chats
+  (`page/layout/messenger-app/messenger-ui/lobby`). Utilitas
+  thread/panel/pengaturan/call/toast pindah ke `src/app/lazy.css` dan
+  dimuat bersama chunk lazy pertama yang membutuhkannya. Konsekuensi
+  jujur: total deploy naik karena sebagian utilitas umum terduplikasi di
+  CSS lazy, dan pengguna yang langsung membuka thread/call mengunduh
+  CSS lazy 6.784 gzip itu saat itu juga — tetapi paint Chats pertama
+  tidak lagi membayarnya.
+- Riwayat lokal (`chat-history.ts`), endpoint sekunder
+  (`api-extras.ts`), bootstrap PWA, dan toaster dimuat dinamis setelah
+  shell tampil/akun diketahui; penentuan pemilik riwayat legacy tetap
+  terjadi saat modul chat initial pertama dimuat, sebelum login/logout.
+- `compiler.removeConsole` aktif (kecuali `error`).
+
+Catatan batas: JS initial 141.375 gzip masih di atas target JS
+135.000 karena framework Next/React mendominasi (±126 KB gzip).
+Anggaran initial total tercapai tanpa mengganti shell; penurunan
+berikutnya yang berarti tetap membutuhkan keputusan shell
+(Vite/Preact/vanilla atau UI Rust/WASM terukur), bukan memangkas fitur.

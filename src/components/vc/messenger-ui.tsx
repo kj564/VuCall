@@ -1,5 +1,6 @@
 'use client'
 
+import * as React from 'react'
 import { cn } from '@/lib/utils'
 import { isOnline } from '@/lib/chat'
 import { avatarUrl, type ApiUser } from '@/lib/api'
@@ -40,7 +41,8 @@ export function Avatar({
   className?: string
 }) {
   const displayName = name || user?.displayName || 'VuCall'
-  const photo = user ? avatarUrl(user) : null
+  const [photoFailed, setPhotoFailed] = React.useState(false)
+  const photo = user && !photoFailed ? avatarUrl(user) : null
   const seed = user?.id || displayName
   const online = isOnline(user?.lastSeenAt)
   const sizes = {
@@ -74,9 +76,7 @@ export function Avatar({
           alt=""
           className="absolute inset-0 size-full rounded-full object-cover"
           loading="lazy"
-          onError={(event) => {
-            event.currentTarget.style.display = 'none'
-          }}
+          onError={() => setPhotoFailed(true)}
         />
       ) : (
         initials(displayName)
@@ -100,6 +100,7 @@ export function IconButton({
   className,
   disabled,
   pressed,
+  autoFocus,
 }: {
   label: string
   children: React.ReactNode
@@ -107,6 +108,7 @@ export function IconButton({
   className?: string
   disabled?: boolean
   pressed?: boolean
+  autoFocus?: boolean
 }) {
   return (
     <button
@@ -115,9 +117,10 @@ export function IconButton({
       aria-pressed={pressed}
       title={label}
       disabled={disabled}
+      autoFocus={autoFocus}
       onClick={onClick}
       className={cn(
-        'vox-press flex size-10 shrink-0 items-center justify-center rounded-full text-[#2d88ff] hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0084ff] disabled:cursor-not-allowed disabled:opacity-35',
+        'vox-press flex size-11 shrink-0 items-center justify-center rounded-full text-[#2d88ff] hover:bg-white/10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#0084ff] disabled:cursor-not-allowed disabled:opacity-35',
         className,
       )}
     >

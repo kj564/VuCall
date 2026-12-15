@@ -165,15 +165,19 @@ interface AuthUser extends UserRow {
   token_hash: string;
 }
 
-async function createSession(env: Env, userId: string): Promise<string> {
+async function createSession(
+  env: Env,
+  userId: string,
+): Promise<{ token: string; expiresAt: number }> {
   const token = newSessionToken();
   const now = Date.now();
+  const expiresAt = now + SESSION_TTL_MS;
   await env.DB.prepare(
     "INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
   )
-    .bind(await hashToken(token), userId, now + SESSION_TTL_MS, now)
+    .bind(await hashToken(token), userId, expiresAt, now)
     .run();
-  return token;
+  return { token, expiresAt };
 }
 
 /** Verifikasi token sesi mentah ke D1. Return user atau null. */
@@ -211,7 +215,7 @@ async function authenticate(env: Env, request: Request): Promise<AuthUser | null
 // ---------------------------------------------------------------------------
 
 interface InboxEvent {
-  event: "message" | "call" | "call-status" | "read" | "profile" | "settings";
+  event: "message" | "call" | "call-status" | "delivered" | "read" | "profile" | "settings";
   peerId?: string;
   messageId?: string;
   callId?: string;
@@ -295,6 +299,15 @@ async function sendPushToUser(
           )
             .bind(subscription.id)
             .run();
+          // Subscription yang gagal terus-menerus (mis. VAPID berganti /
+          // endpoint mati tanpa 404/410) akhirnya dibuang agar tidak
+          // dicoba selamanya di setiap pesan. Sukses mereset hitungan,
+          // jadi gangguan sesaat tidak menghapus subscription sehat.
+          await env.DB.prepare(
+            "DELETE FROM push_subscriptions WHERE id = ? AND failure_count >= 50",
+          )
+            .bind(subscription.id)
+            .run();
         }
       } catch {
         failed += 1;
@@ -372,8 +385,12 @@ async function handleRegister(env: Env, request: Request): Promise<Response> {
     return fail(env, request, 409, "email_taken");
   }
 
-  const token = await createSession(env, user.id);
-  return json(env, request, 201, { token, user: toPublicUser(user) });
+  const { token, expiresAt } = await createSession(env, user.id);
+  return json(env, request, 201, {
+    token,
+    sessionExpiresAt: expiresAt,
+    user: toPublicUser(user),
+  });
 }
 
 async function handleLogin(env: Env, request: Request): Promise<Response> {
@@ -407,8 +424,19 @@ async function handleLogin(env: Env, request: Request): Promise<Response> {
   await env.DB.prepare("UPDATE users SET last_seen_at = ? WHERE id = ?")
     .bind(row.last_seen_at, row.id)
     .run();
-  const token = await createSession(env, row.id);
-  return json(env, request, 200, { token, user: toPublicUser(row) });
+  // Bersihkan sesi kedaluwarsa user ini sekalian (housekeeping murah,
+  // terindeks user_id); sesi aktif di perangkat lain tidak disentuh.
+  await env.DB.prepare(
+    "DELETE FROM sessions WHERE user_id = ? AND expires_at <= ?",
+  )
+    .bind(row.id, Date.now())
+    .run();
+  const { token, expiresAt } = await createSession(env, row.id);
+  return json(env, request, 200, {
+    token,
+    sessionExpiresAt: expiresAt,
+    user: toPublicUser(row),
+  });
 }
 
 async function handleLogout(env: Env, request: Request, me: AuthUser): Promise<Response> {
@@ -529,15 +557,45 @@ async function handleDeleteContact(
   return json(env, request, 200, { ok: true, removed: (res.meta.changes ?? 0) > 0 });
 }
 
+interface MessageRow {
+  id: string;
+  sender_id: string;
+  recipient_id: string;
+  envelope: string;
+  created_at: number;
+  delivered_at: number | null;
+  read_at: number | null;
+  client_message_id: string | null;
+}
+
+const MESSAGE_COLUMNS =
+  "id, sender_id, recipient_id, envelope, created_at, delivered_at, read_at, client_message_id";
+
+/** Envelope tetap ciphertext apa adanya; server tidak membacanya. */
+function toPublicMessage(m: MessageRow) {
+  return {
+    id: m.id,
+    senderId: m.sender_id,
+    recipientId: m.recipient_id,
+    envelope: m.envelope,
+    createdAt: m.created_at,
+    deliveredAt: m.delivered_at,
+    readAt: m.read_at,
+    clientMessageId: m.client_message_id,
+  };
+}
+
+// Kunci idempotency client: stabil per pesan antrean keluar (mis. UUID
+// pesan optimistis). Cukup longgar untuk format client lama/baru, cukup
+// ketat untuk menolak sampah. Unik per pengirim (migration 0005).
+const CLIENT_MESSAGE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/;
+
 async function handlePostMessage(
   env: Env,
   request: Request,
   me: AuthUser,
   ctx: ExecutionContext,
 ): Promise<Response> {
-  if (!hitRateLimit(`msg:${me.id}`, MESSAGE_LIMIT, MESSAGE_WINDOW_MS)) {
-    return fail(env, request, 429, "rate_limited");
-  }
   const body = await readJsonBody(request);
   if (!body) return fail(env, request, 400, "invalid_json");
   const recipientId = validUserId(body.recipientId);
@@ -549,6 +607,45 @@ async function handlePostMessage(
   if (encoder.encode(body.envelope).byteLength > MAX_ENVELOPE_BYTES) {
     return fail(env, request, 413, "envelope_too_large");
   }
+  let clientMessageId: string | null = null;
+  if (body.clientMessageId !== undefined && body.clientMessageId !== null) {
+    if (
+      typeof body.clientMessageId !== "string" ||
+      !CLIENT_MESSAGE_ID_RE.test(body.clientMessageId)
+    ) {
+      return fail(env, request, 400, "invalid_client_message_id");
+    }
+    clientMessageId = body.clientMessageId;
+  }
+
+  // Retry dengan kunci yang sama mengembalikan pesan asli (200,
+  // deduplicated) tanpa insert/notify/push ulang. Envelope TIDAK
+  // dibandingkan: retry client mengenkripsi ulang sehingga ciphertext
+  // berbeda walau plaintext sama. Kunci yang sama untuk penerima lain
+  // adalah konflik pemakaian kunci, bukan retry.
+  if (clientMessageId) {
+    const existing = await env.DB.prepare(
+      `SELECT ${MESSAGE_COLUMNS} FROM messages
+        WHERE sender_id = ? AND client_message_id = ?`,
+    )
+      .bind(me.id, clientMessageId)
+      .first<MessageRow>();
+    if (existing) {
+      if (existing.recipient_id !== recipientId) {
+        return fail(env, request, 409, "idempotency_conflict");
+      }
+      return json(env, request, 200, {
+        id: existing.id,
+        createdAt: existing.created_at,
+        deduplicated: true,
+        message: toPublicMessage(existing),
+      });
+    }
+  }
+
+  if (!hitRateLimit(`msg:${me.id}`, MESSAGE_LIMIT, MESSAGE_WINDOW_MS)) {
+    return fail(env, request, 429, "rate_limited");
+  }
 
   const recipient = await env.DB.prepare("SELECT id FROM users WHERE id = ?")
     .bind(recipientId)
@@ -556,14 +653,38 @@ async function handlePostMessage(
   if (!recipient) return fail(env, request, 404, "user_not_found");
 
   // Envelope = ciphertext dari client; disimpan apa adanya, tak pernah dibaca.
+  // ON CONFLICT menutup balapan dua retry bersamaan yang sama-sama lolos
+  // pemeriksaan di atas: yang kalah mengambil baris pemenang.
   const id = crypto.randomUUID();
   const createdAt = Date.now();
-  await env.DB.prepare(
-    `INSERT INTO messages (id, sender_id, recipient_id, envelope, created_at, delivered_at)
-     VALUES (?, ?, ?, ?, ?, NULL)`,
+  const inserted = await env.DB.prepare(
+    `INSERT INTO messages (id, sender_id, recipient_id, envelope, created_at,
+                           delivered_at, read_at, client_message_id)
+     VALUES (?, ?, ?, ?, ?, NULL, NULL, ?)
+     ON CONFLICT(sender_id, client_message_id)
+       WHERE client_message_id IS NOT NULL DO NOTHING`,
   )
-    .bind(id, me.id, recipientId, body.envelope, createdAt)
+    .bind(id, me.id, recipientId, body.envelope, createdAt, clientMessageId)
     .run();
+  if ((inserted.meta.changes ?? 0) === 0 && clientMessageId) {
+    const winner = await env.DB.prepare(
+      `SELECT ${MESSAGE_COLUMNS} FROM messages
+        WHERE sender_id = ? AND client_message_id = ?`,
+    )
+      .bind(me.id, clientMessageId)
+      .first<MessageRow>();
+    if (winner) {
+      if (winner.recipient_id !== recipientId) {
+        return fail(env, request, 409, "idempotency_conflict");
+      }
+      return json(env, request, 200, {
+        id: winner.id,
+        createdAt: winner.created_at,
+        deduplicated: true,
+        message: toPublicMessage(winner),
+      });
+    }
+  }
   // Realtime inbox; Web Push generik hanya bila penerima tidak terhubung.
   ctx.waitUntil(
     notifyUser(
@@ -578,6 +699,7 @@ async function handlePostMessage(
   return json(env, request, 201, {
     id,
     createdAt,
+    deduplicated: false,
     message: {
       id,
       senderId: me.id,
@@ -585,31 +707,46 @@ async function handlePostMessage(
       envelope: body.envelope,
       createdAt,
       deliveredAt: null,
+      readAt: null,
+      clientMessageId,
     },
   });
 }
 
-interface MessageRow {
+// Cursor pagination thread: pasangan (created_at, id) pesan batas, urutan
+// stabil walau banyak pesan semilisekon. Client memperlakukannya opaque:
+// olderCursor dipakai sebagai ?before=, newerCursor sebagai ?after=.
+interface MessageCursor {
+  createdAt: number;
   id: string;
-  sender_id: string;
-  recipient_id: string;
-  envelope: string;
-  created_at: number;
-  delivered_at: number | null;
 }
 
-/** Envelope tetap ciphertext apa adanya; server tidak membacanya. */
-function toPublicMessage(m: MessageRow) {
-  return {
-    id: m.id,
-    senderId: m.sender_id,
-    recipientId: m.recipient_id,
-    envelope: m.envelope,
-    createdAt: m.created_at,
-    deliveredAt: m.delivered_at,
-  };
+const CURSOR_RE = /^(\d{1,16}):([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+function parseCursor(raw: string | null): MessageCursor | null | "invalid" {
+  if (raw === null) return null;
+  const match = CURSOR_RE.exec(raw);
+  if (!match?.[1] || !match[2]) return "invalid";
+  const createdAt = Number(match[1]);
+  if (!Number.isSafeInteger(createdAt)) return "invalid";
+  return { createdAt, id: match[2] };
 }
 
+function cursorOf(m: MessageRow): string {
+  return `${m.created_at}:${m.id}`;
+}
+
+/**
+ * GET /api/messages?with=<peerId>
+ * - tanpa cursor/since: halaman TERBARU (limit pesan terakhir, urut naik).
+ * - ?after=<cursor>: pesan sesudah cursor, urut naik (sinkron inkremental).
+ * - ?before=<cursor>: halaman tepat sebelum cursor (muat lebih lama).
+ * - ?since=<epochMs> (legacy): pesan created_at > since, urut naik;
+ *   lanjutkan dengan after=newerCursor bila hasMoreNewer agar tidak ada
+ *   pesan yang hilang melewati satu halaman.
+ * Respons selalu menyertakan page {limit, hasMoreOlder, hasMoreNewer,
+ * olderCursor, newerCursor}; pesan selalu urut (created_at, id) naik.
+ */
 async function handleListMessages(
   env: Env,
   request: Request,
@@ -618,25 +755,143 @@ async function handleListMessages(
 ): Promise<Response> {
   const withId = validUserId(url.searchParams.get("with"));
   if (!withId) return fail(env, request, 400, "invalid_with");
-  const sinceRaw = url.searchParams.get("since") ?? "0";
-  const since = Number(sinceRaw);
-  if (!Number.isSafeInteger(since) || since < 0) {
-    return fail(env, request, 400, "invalid_since");
+
+  const limitRaw = url.searchParams.get("limit");
+  const limit = limitRaw === null ? 200 : Number(limitRaw);
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) {
+    return fail(env, request, 400, "invalid_limit");
   }
-  const { results } = await env.DB.prepare(
-    `SELECT id, sender_id, recipient_id, envelope, created_at, delivered_at
-       FROM messages
-      WHERE ((sender_id = ? AND recipient_id = ?)
-          OR (sender_id = ? AND recipient_id = ?))
-        AND created_at > ?
-      ORDER BY created_at ASC, id ASC
-      LIMIT 200`,
-  )
-    .bind(me.id, withId, withId, me.id, since)
-    .all<MessageRow>();
-  return json(env, request, 200, { messages: results.map(toPublicMessage) });
+  const before = parseCursor(url.searchParams.get("before"));
+  const after = parseCursor(url.searchParams.get("after"));
+  if (before === "invalid" || after === "invalid") {
+    return fail(env, request, 400, "invalid_cursor");
+  }
+  const sinceRaw = url.searchParams.get("since");
+  let since: number | null = null;
+  if (sinceRaw !== null) {
+    since = Number(sinceRaw);
+    if (!Number.isSafeInteger(since) || since < 0) {
+      return fail(env, request, 400, "invalid_since");
+    }
+  }
+  if ((before && after) || (since !== null && (before || after))) {
+    return fail(env, request, 400, "invalid_pagination");
+  }
+
+  const pair = `((sender_id = ? AND recipient_id = ?)
+              OR (sender_id = ? AND recipient_id = ?))`;
+  const pairBinds = [me.id, withId, withId, me.id];
+  // Ambil limit+1 untuk tahu masih ada halaman berikutnya ke arah jalan.
+  let rows: MessageRow[];
+  let hasMoreTravel: boolean;
+  if (before) {
+    const { results } = await env.DB.prepare(
+      `SELECT ${MESSAGE_COLUMNS} FROM messages
+        WHERE ${pair}
+          AND (created_at < ? OR (created_at = ? AND id < ?))
+        ORDER BY created_at DESC, id DESC
+        LIMIT ?`,
+    )
+      .bind(...pairBinds, before.createdAt, before.createdAt, before.id, limit + 1)
+      .all<MessageRow>();
+    hasMoreTravel = results.length > limit;
+    rows = results.slice(0, limit).reverse();
+  } else if (after || since !== null) {
+    const bound = after
+      ? {
+          clause: "(created_at > ? OR (created_at = ? AND id > ?))",
+          binds: [after.createdAt, after.createdAt, after.id],
+        }
+      : { clause: "created_at > ?", binds: [since as number] };
+    const { results } = await env.DB.prepare(
+      `SELECT ${MESSAGE_COLUMNS} FROM messages
+        WHERE ${pair} AND ${bound.clause}
+        ORDER BY created_at ASC, id ASC
+        LIMIT ?`,
+    )
+      .bind(...pairBinds, ...bound.binds, limit + 1)
+      .all<MessageRow>();
+    hasMoreTravel = results.length > limit;
+    rows = results.slice(0, limit);
+  } else {
+    const { results } = await env.DB.prepare(
+      `SELECT ${MESSAGE_COLUMNS} FROM messages
+        WHERE ${pair}
+        ORDER BY created_at DESC, id DESC
+        LIMIT ?`,
+    )
+      .bind(...pairBinds, limit + 1)
+      .all<MessageRow>();
+    hasMoreTravel = results.length > limit;
+    rows = results.slice(0, limit).reverse();
+  }
+
+  // Arah berlawanan dari arah jalan: satu query EXISTS terindeks.
+  const existsBeyond = async (
+    cursor: MessageCursor,
+    direction: "older" | "newer",
+    inclusive = false,
+  ): Promise<boolean> => {
+    const cmp = direction === "older" ? "<" : ">";
+    const eq = inclusive ? "=" : cmp;
+    const row = await env.DB.prepare(
+      `SELECT 1 AS found FROM messages
+        WHERE ${pair}
+          AND (created_at ${cmp} ? OR (created_at = ? AND id ${eq} ?))
+        LIMIT 1`,
+    )
+      .bind(...pairBinds, cursor.createdAt, cursor.createdAt, cursor.id)
+      .first<{ found: number }>();
+    return row !== null;
+  };
+
+  const first = rows[0];
+  const last = rows[rows.length - 1];
+  let hasMoreOlder: boolean;
+  let hasMoreNewer: boolean;
+  if (before || (!after && since === null)) {
+    // Jalan mundur / halaman terbaru: travel = ke arah lebih lama.
+    hasMoreOlder = hasMoreTravel;
+    const anchor = last
+      ? { createdAt: last.created_at, id: last.id }
+      : before;
+    // Halaman kosong sebelum cursor pertama: pesan cursor itu sendiri
+    // adalah pesan yang lebih baru (inklusif).
+    hasMoreNewer = anchor
+      ? await existsBeyond(anchor, "newer", !last)
+      : false;
+  } else {
+    hasMoreNewer = hasMoreTravel;
+    const anchor = first
+      ? { createdAt: first.created_at, id: first.id }
+      : (after ?? (since !== null ? { createdAt: since, id: "\uffff" } : null));
+    hasMoreOlder = anchor
+      ? await existsBeyond(anchor, "older", !first && after !== null)
+      : false;
+  }
+
+  return json(env, request, 200, {
+    messages: rows.map(toPublicMessage),
+    page: {
+      limit,
+      hasMoreOlder,
+      hasMoreNewer,
+      olderCursor: first ? cursorOf(first) : null,
+      newerCursor: last ? cursorOf(last) : null,
+    },
+  });
 }
 
+type AckKind = "delivered" | "read";
+
+/**
+ * Ack penerima, dua semantik terpisah:
+ * - kind=delivered: perangkat penerima sudah menerima (delivered_at),
+ *   pesan TETAP unread.
+ * - kind=read: penerima membuka/membaca thread (read_at, sekaligus
+ *   delivered_at bila belum terisi karena membaca mengimplikasikan menerima).
+ * Tanpa kind = read, semantik ack client lama (ack saat thread dibuka).
+ */
 async function handleAckMessages(
   env: Env,
   request: Request,
@@ -648,6 +903,10 @@ async function handleAckMessages(
   if (!Array.isArray(body.ids) || body.ids.length === 0 || body.ids.length > 200) {
     return fail(env, request, 400, "invalid_ids");
   }
+  const kind: AckKind = body.kind === undefined ? "read" : (body.kind as AckKind);
+  if (kind !== "delivered" && kind !== "read") {
+    return fail(env, request, 400, "invalid_ack_kind");
+  }
   const ids: string[] = [];
   for (const id of body.ids) {
     const valid = validUserId(id);
@@ -655,21 +914,85 @@ async function handleAckMessages(
     ids.push(valid);
   }
   const placeholders = ids.map(() => "?").join(",");
+  const pendingColumn = kind === "read" ? "read_at" : "delivered_at";
   const { results: senders } = await env.DB.prepare(
     `SELECT DISTINCT sender_id FROM messages
-      WHERE recipient_id = ? AND delivered_at IS NULL AND id IN (${placeholders})`,
+      WHERE recipient_id = ? AND ${pendingColumn} IS NULL AND id IN (${placeholders})`,
   )
     .bind(me.id, ...ids)
     .all<{ sender_id: string }>();
+  const now = Date.now();
+  const res =
+    kind === "read"
+      ? await env.DB.prepare(
+          `UPDATE messages
+              SET read_at = COALESCE(read_at, ?),
+                  delivered_at = COALESCE(delivered_at, ?)
+            WHERE recipient_id = ? AND read_at IS NULL AND id IN (${placeholders})`,
+        )
+          .bind(now, now, me.id, ...ids)
+          .run()
+      : await env.DB.prepare(
+          `UPDATE messages SET delivered_at = COALESCE(delivered_at, ?)
+            WHERE recipient_id = ? AND delivered_at IS NULL AND id IN (${placeholders})`,
+        )
+          .bind(now, me.id, ...ids)
+          .run();
+  if ((res.meta.changes ?? 0) > 0) {
+    for (const sender of senders) {
+      ctx.waitUntil(notifyInbox(env, sender.sender_id, { event: kind, peerId: me.id }));
+    }
+  }
+  return json(env, request, 200, { ok: true, kind, updated: res.meta.changes ?? 0 });
+}
+
+/**
+ * Tandai semua pesan masuk dari peer-peer ini sebagai delivered (bukan
+ * read). Dipanggil client saat daftar percakapan/inbox tersinkron:
+ * perangkat penerima terbukti online dan pesan tersedia, tetapi thread
+ * belum tentu dibuka. Idempotent; hanya baris delivered_at NULL berubah.
+ */
+async function handleMarkDelivered(
+  env: Env,
+  request: Request,
+  me: AuthUser,
+  ctx: ExecutionContext,
+): Promise<Response> {
+  const body = await readJsonBody(request);
+  if (!body) return fail(env, request, 400, "invalid_json");
+  if (
+    !Array.isArray(body.peerIds) ||
+    body.peerIds.length === 0 ||
+    body.peerIds.length > 100
+  ) {
+    return fail(env, request, 400, "invalid_peer_ids");
+  }
+  const peerIds: string[] = [];
+  for (const id of body.peerIds) {
+    const valid = validUserId(id);
+    if (!valid || valid === me.id) return fail(env, request, 400, "invalid_peer_ids");
+    if (!peerIds.includes(valid)) peerIds.push(valid);
+  }
+  const placeholders = peerIds.map(() => "?").join(",");
+  const { results: senders } = await env.DB.prepare(
+    `SELECT DISTINCT sender_id FROM messages
+      WHERE recipient_id = ? AND delivered_at IS NULL
+        AND sender_id IN (${placeholders})`,
+  )
+    .bind(me.id, ...peerIds)
+    .all<{ sender_id: string }>();
   const res = await env.DB.prepare(
     `UPDATE messages SET delivered_at = ?
-      WHERE recipient_id = ? AND delivered_at IS NULL AND id IN (${placeholders})`,
+      WHERE recipient_id = ? AND delivered_at IS NULL
+        AND sender_id IN (${placeholders})`,
   )
-    .bind(Date.now(), me.id, ...ids)
+    .bind(Date.now(), me.id, ...peerIds)
     .run();
   if ((res.meta.changes ?? 0) > 0) {
     for (const sender of senders) {
-      ctx.waitUntil(notifyInbox(env, sender.sender_id, { event: "read", peerId: me.id }));
+      ctx.waitUntil(
+        notifyInbox(env, sender.sender_id, { event: "delivered", peerId: me.id }),
+      );
     }
   }
   return json(env, request, 200, { ok: true, updated: res.meta.changes ?? 0 });
@@ -1189,6 +1512,8 @@ interface ConversationRow extends UserRow {
   lm_envelope: string | null;
   lm_created_at: number | null;
   lm_delivered_at: number | null;
+  lm_read_at: number | null;
+  lm_client_message_id: string | null;
   unread_count: number;
 }
 
@@ -1197,7 +1522,8 @@ interface ConversationRow extends UserRow {
  * yang pernah bertukar pesan dengan saya (termasuk pengirim yang belum
  * jadi kontak, agar pesan masuk tidak tersembunyi). latestMessage hanya
  * metadata + envelope ciphertext untuk preview terdekripsi di client;
- * unreadCount = pesan masuk yang belum di-ack (delivered_at IS NULL).
+ * unreadCount = pesan masuk yang belum dibaca (read_at IS NULL);
+ * delivered saja tidak mengurangi unread.
  */
 async function handleListConversations(
   env: Env,
@@ -1217,9 +1543,10 @@ async function handleListConversations(
             lm.id AS lm_id, lm.sender_id AS lm_sender_id,
             lm.recipient_id AS lm_recipient_id, lm.envelope AS lm_envelope,
             lm.created_at AS lm_created_at, lm.delivered_at AS lm_delivered_at,
+            lm.read_at AS lm_read_at, lm.client_message_id AS lm_client_message_id,
             (SELECT COUNT(*) FROM messages um
               WHERE um.sender_id = u.id AND um.recipient_id = ?
-                AND um.delivered_at IS NULL) AS unread_count
+                AND um.read_at IS NULL) AS unread_count
        FROM peers p
        JOIN users u ON u.id = p.peer_id
        LEFT JOIN messages lm ON lm.id = (
@@ -1249,6 +1576,8 @@ async function handleListConversations(
               envelope: row.lm_envelope as string,
               created_at: row.lm_created_at as number,
               delivered_at: row.lm_delivered_at,
+              read_at: row.lm_read_at,
+              client_message_id: row.lm_client_message_id,
             }),
       unreadCount: row.unread_count,
       lastMessageAt: row.lm_created_at,
@@ -1635,6 +1964,9 @@ export default {
         }
         if (pathname === "/api/messages/ack" && method === "POST") {
           return await handleAckMessages(env, request, me, ctx);
+        }
+        if (pathname === "/api/messages/delivered" && method === "POST") {
+          return await handleMarkDelivered(env, request, me, ctx);
         }
         if (pathname === "/api/conversation-settings" && method === "GET") {
           return await handleListConversationSettings(env, request, me);

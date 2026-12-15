@@ -1,18 +1,12 @@
 'use client'
 
+import '@/app/lazy.css'
+
 import React, { useEffect, useRef, useState } from 'react'
 import { navigate, useSearchParamsState } from '@/lib/router'
-import {
-  ArrowLeft,
-  Eye,
-  EyeOff,
-  MessageCircle,
-  Minimize2,
-  PhoneOff,
-  Share2,
-  Sparkles,
-} from 'lucide-react'
+import { ArrowLeft, Eye, EyeOff, PhoneOff, Share2 } from 'lucide-react'
 import { api } from '@/lib/api'
+import { apiExtras } from '@/lib/api-extras'
 import { ensureCrypto, useAuthStore } from '@/lib/auth'
 import { decryptMessage, encryptMessage, fromB64, toB64 } from '@/lib/crypto'
 import { ChatPanel } from './chat-panel'
@@ -28,6 +22,7 @@ import { CallTimer } from './call-timer'
 import { QualityBars } from './quality-bars'
 import { PreJoin } from './pre-join'
 import { ReactionsOverlay, ReactionPicker } from './reactions-overlay'
+import { useRingtone } from '@/lib/ringtone'
 
 // iOS Safari exposes Picture-in-Picture via webkit-prefixed methods that
 // aren't in the standard lib typings.
@@ -100,6 +95,7 @@ export function CallRoom() {
     void initAuth()
   }, [initAuth])
 
+
   const {
     status,
     statusDetail,
@@ -141,9 +137,17 @@ export function CallRoom() {
     reactions,
     pushReaction,
     dropReaction,
+    reset: resetCallStore,
   } = useVCStore()
   const peerPubKeyRef = useRef<Uint8Array | null>(null)
   const peerIdRef = useRef<string | null>(null)
+
+  // State panggilan sebelumnya tidak boleh bocor ke panggilan berikutnya
+  // (stream mati, timer lama, status ended).
+  useEffect(() => {
+    resetCallStore()
+    return () => resetCallStore()
+  }, [resetCallStore])
 
   // Derived status flags (declared up-front so the effects below can reference
   // them without hitting the temporal dead zone).
@@ -164,6 +168,10 @@ export function CallRoom() {
   const [copied, setCopied] = useState(false)
   const [joined, setJoined] = useState(false)
   const [canSwitchCamera, setCanSwitchCamera] = useState(false)
+  const [canShareScreen] = useState(
+    () => typeof navigator !== 'undefined' && typeof navigator.mediaDevices?.getDisplayMedia === 'function',
+  )
+  const [deviceState, setDeviceState] = useState({ hasMic: true, hasCam: true, synthetic: false })
   const [showEffects, setShowEffects] = useState(false)
   const [dataSaver, setDataSaver] = useState(
     () => typeof window !== 'undefined' && localStorage.getItem('vucall:data-saver') === '1',
@@ -216,17 +224,19 @@ export function CallRoom() {
   useEffect(() => {
     if (!roomId) return
     let disposed = false
-    void acquireLocalMedia('user', { dataSaver: localStorage.getItem('vucall:data-saver') === '1' }).then((acq) => {
+    void acquireLocalMedia('user', {
+      dataSaver: localStorage.getItem('vucall:data-saver') === '1',
+      audioOnly: callMode === 'audio',
+    }).then((acq) => {
       if (disposed) {
         acq.cleanup()
         return
       }
       mediaRef.current = acq
       mediaCleanupRef.current = acq.cleanup
-      if (callMode === 'audio') {
-        acq.stream.getVideoTracks().forEach((track) => { track.enabled = false })
-      }
+      setDeviceState({ hasMic: acq.hasMic, hasCam: acq.hasCam, synthetic: acq.synthetic })
       setLocalStream(acq.stream)
+      setMic(acq.hasMic)
       setCam(callMode === 'audio' ? false : acq.camEnabled)
     })
     return () => {
@@ -256,7 +266,7 @@ export function CallRoom() {
             startCallTimer()
             const { token } = useAuthStore.getState()
             if (token && callId && callDirection === 'incoming') {
-              void api.updateCall(token, callId, 'answered').catch(() => {})
+              void apiExtras.updateCall(token, callId, 'answered').catch(() => {})
             }
           }
         },
@@ -264,7 +274,9 @@ export function CallRoom() {
           if (!disposed) setReconnectAttempt(n)
         },
         onError: (m: string) => {
-          if (!disposed) setError(m)
+          if (disposed) return
+          setError(m)
+          toast({ title: m })
         },
         onQuality: (q) => {
           if (!disposed) setNetworkQuality(q)
@@ -308,7 +320,7 @@ export function CallRoom() {
         // Resolve the peer's identity public key for in-call E2EE chat.
         const { token } = useAuthStore.getState()
         if (token) {
-          void api
+          void apiExtras
             .getUser(token, info.from)
             .then(({ user: peer }) => {
               if (peer.identityPublicKey) {
@@ -425,6 +437,13 @@ export function CallRoom() {
     return () => document.removeEventListener('fullscreenchange', onFsChange)
   }, [])
 
+  // Ringback lembut saat menunggu lawan menjawab (setelah gestur Join,
+  // jadi patuh kebijakan autoplay). Berhenti saat terhubung/berakhir.
+  useRingtone(
+    joined && callDirection === 'outgoing' && (status === 'waiting' || status === 'connecting'),
+    'ringback',
+  )
+
   // PiP is user-initiated only; switching tabs/apps won't force PiP or
   // silently disable the camera track.
 
@@ -442,7 +461,7 @@ export function CallRoom() {
     const { token } = useAuthStore.getState()
     if (token && callId) {
       const nextStatus = callDirection === 'incoming' && !connected ? 'declined' : 'ended'
-      void api.updateCall(token, callId, nextStatus).catch(() => {})
+      void apiExtras.updateCall(token, callId, nextStatus).catch(() => {})
     }
     navigate(peerParamId ? `/?chat=${encodeURIComponent(peerParamId)}` : '/')
   }
@@ -457,18 +476,28 @@ export function CallRoom() {
    *  sent) + sync the store. */
   function handleToggleMic() {
     const t = localStreamRef.current?.getAudioTracks()[0]
-    const next = t ? !t.enabled : !micOn
-    if (t) t.enabled = next
-    setMic(next)
+    if (!t || !deviceState.hasMic) {
+      toast({ title: 'Mikrofon tidak tersedia', description: 'Izinkan mikrofon di pengaturan browser.' })
+      return
+    }
+    t.enabled = !t.enabled
+    setMic(t.enabled)
   }
   function handleToggleCam() {
     const t = localStreamRef.current?.getVideoTracks()[0]
-    const next = t ? !t.enabled : !camOn
-    if (t) t.enabled = next
-    setCam(next)
+    if (!t || !deviceState.hasCam) {
+      toast({ title: 'Kamera tidak tersedia', description: 'Izinkan kamera di pengaturan browser.' })
+      return
+    }
+    t.enabled = !t.enabled
+    setCam(t.enabled)
   }
   async function handleSwitchCamera() {
-    await managerRef.current?.switchCamera()
+    const ok = await managerRef.current?.switchCamera()
+    if (!ok) {
+      toast({ title: 'Tidak dapat mengganti kamera', description: 'Kamera lain mungkin sedang dipakai aplikasi lain.' })
+      return
+    }
     setFacing(managerRef.current?.getFacing() ?? 'user')
     // After switching, re-apply the mirror canvas if the front cam + setting on.
     const m = managerRef.current
@@ -610,7 +639,9 @@ export function CallRoom() {
       signalingRef.current?.sendSignal('chat', { envelope: envelopeB64 })
       pushChat({ id: crypto.randomUUID(), from: 'me', text, ts: Date.now() })
       if (token) {
-        void api.sendMessage(token, peerIdRef.current, envelopeB64).catch(() => {})
+        void api
+          .sendMessage(token, peerIdRef.current, envelopeB64, `call-${crypto.randomUUID()}`)
+          .catch(() => {})
       }
     } catch {
       toast({ title: 'Gagal mengenkripsi pesan.' })
@@ -623,7 +654,7 @@ export function CallRoom() {
       setCopied(true)
       setTimeout(() => setCopied(false), 2000)
     } catch {
-      /* ignore */
+      toast({ title: 'Gagal menyalin tautan', description: 'Salin alamat halaman secara manual.' })
     }
   }
 
@@ -697,6 +728,11 @@ export function CallRoom() {
         roomId={roomId}
         displayName={peerName}
         mode={callMode}
+        hasMic={deviceState.hasMic}
+        hasCam={deviceState.hasCam}
+        synthetic={deviceState.synthetic}
+        dataSaver={dataSaver}
+        onToggleDataSaver={toggleDataSaver}
         onBack={() => navigate(peerParamId ? `/?chat=${encodeURIComponent(peerParamId)}` : '/')}
         onToggleMic={handleToggleMic}
         onToggleCam={handleToggleCam}
@@ -765,7 +801,7 @@ export function CallRoom() {
                   </p>
                 </div>
                 {showWaiting && (
-                  <button type="button" onClick={copyLink} className="mt-1 inline-flex items-center gap-2 rounded-full bg-[#0084ff] px-4 py-2 text-sm font-semibold text-white transition hover:bg-[#0073e6]">
+                  <button type="button" onClick={copyLink} className="mt-1 inline-flex min-h-11 items-center gap-2 rounded-full bg-[#0084ff] px-4 py-2 text-sm font-semibold text-white transition hover:bg-[#0073e6] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white">
                     <Share2 className="size-4" aria-hidden="true" /> {copied ? 'Tautan disalin' : 'Salin tautan undangan'}
                   </button>
                 )}
@@ -775,7 +811,7 @@ export function CallRoom() {
         </div>
 
         {!selfHidden ? (
-          <div data-vc="local" className="absolute right-3 top-20 z-20 aspect-[3/4] w-24 overflow-hidden rounded-[20px] bg-[#242526] shadow-2xl shadow-black/50 ring-1 ring-white/20 sm:right-5 sm:top-24 sm:w-36">
+          <div data-vc="local" className="absolute right-3 top-[calc(5rem+env(safe-area-inset-top))] z-20 aspect-[3/4] w-24 overflow-hidden rounded-[20px] bg-[#242526] shadow-2xl shadow-black/50 ring-1 ring-white/20 sm:right-5 sm:w-36 landscape:max-lg:w-24">
             <VideoTile
               stream={localStream}
               mirror={mirror && facing === 'user' && !sharing}
@@ -789,17 +825,17 @@ export function CallRoom() {
                 </div>
               }
             />
-            <button type="button" aria-label="Sembunyikan pratinjau lokal" onClick={() => setSelfHidden(true)} className="absolute right-1.5 top-1.5 flex size-7 items-center justify-center rounded-full bg-black/55 text-white backdrop-blur transition hover:bg-black/75">
+            <button type="button" aria-label="Sembunyikan pratinjau lokal" onClick={() => setSelfHidden(true)} className="absolute right-1 top-1 flex size-11 items-center justify-center rounded-full bg-black/55 text-white backdrop-blur transition hover:bg-black/75 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white">
               <EyeOff className="size-3.5" />
             </button>
           </div>
         ) : (
-          <button type="button" onClick={() => setSelfHidden(false)} className="absolute right-3 top-20 z-20 flex items-center gap-1.5 rounded-full bg-black/55 px-3.5 py-2 text-xs font-medium text-white ring-1 ring-white/10 backdrop-blur transition hover:bg-black/75 sm:right-5 sm:top-24">
+          <button type="button" onClick={() => setSelfHidden(false)} className="absolute right-3 top-[calc(5rem+env(safe-area-inset-top))] z-20 flex min-h-11 items-center gap-1.5 rounded-full bg-black/55 px-3.5 py-2 text-xs font-medium text-white ring-1 ring-white/10 backdrop-blur transition hover:bg-black/75 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white sm:right-5">
             <Eye className="size-4" /> Tampilkan kamera
           </button>
         )}
 
-        <div className="pointer-events-none absolute inset-x-0 top-0 z-20 bg-gradient-to-b from-black/70 via-black/35 to-transparent px-4 pb-10 pt-3 sm:px-5">
+        <div className="pointer-events-none absolute inset-x-0 top-0 z-20 bg-gradient-to-b from-black/70 via-black/35 to-transparent px-4 pb-10 pt-[max(0.75rem,env(safe-area-inset-top))] sm:px-5">
           <div className="flex items-center gap-3">
             <span className="relative flex size-11 shrink-0 items-center justify-center rounded-full bg-gradient-to-br from-[#0084ff] via-[#7b2ff7] to-[#f107a3] text-sm font-bold">
               {peerName.slice(0, 2).toUpperCase() || 'VC'}
@@ -808,7 +844,7 @@ export function CallRoom() {
             <div className="min-w-0">
               <p className="truncate text-[15px] font-semibold leading-5">{peerName}</p>
               <div className="flex items-center gap-1.5 text-xs text-white/70">
-                <span>{connected ? 'Terhubung' : showReconnecting ? 'Menyambungkan kembali' : showWaiting ? callMode === 'audio' ? 'Memanggil' : 'Menunggu teman bergabung' : 'Menghubungkan'}</span>
+                <span role="status" aria-live="polite">{connected ? 'Terhubung' : showReconnecting ? 'Menyambungkan kembali' : showWaiting ? callMode === 'audio' ? 'Memanggil' : 'Menunggu teman bergabung' : 'Menghubungkan'}</span>
                 {connected && (
                   <>
                     <span className="text-white/35">·</span>
@@ -857,7 +893,7 @@ export function CallRoom() {
         />
       </div>
 
-      <div className="absolute bottom-[max(1rem,env(safe-area-inset-bottom))] left-1/2 z-30 flex max-w-[calc(100vw-0.75rem)] -translate-x-1/2 items-center gap-2">
+      <div className="absolute bottom-[max(1rem,env(safe-area-inset-bottom))] left-1/2 z-30 max-w-[calc(100vw-0.75rem)] -translate-x-1/2">
         <CallControls
           micOn={micOn}
           camOn={camOn}
@@ -874,22 +910,16 @@ export function CallRoom() {
           onSwitchCamera={handleSwitchCamera}
           onEnd={handleEnd}
           canSwitchCamera={canSwitchCamera}
+          canShareScreen={canShareScreen}
           disabled={!joined || showFailed || showEnded}
+          effectsOpen={showEffects}
+          onToggleEffects={() => setShowEffects(!showEffects)}
+          pipActive={pipActive}
+          onTogglePiP={() => void togglePiP()}
+          chatOpen={chatOpen}
+          unreadCount={unreadCount}
+          onToggleChat={() => setChatOpen(!chatOpen)}
         />
-        <button type="button" onClick={() => setShowEffects(!showEffects)} aria-label="Efek dan reaksi" aria-pressed={showEffects} title="Efek dan reaksi" className={cn('vox-press flex size-11 shrink-0 items-center justify-center rounded-full bg-black/55 text-white shadow-2xl shadow-black/40 ring-1 ring-white/10 backdrop-blur-2xl transition hover:bg-black/70 sm:size-12', showEffects && 'bg-white text-black hover:bg-white/90')}>
-          <Sparkles className="size-5" />
-        </button>
-        <button type="button" onClick={togglePiP} aria-label={pipActive ? 'Keluar dari Picture-in-Picture' : 'Picture-in-Picture'} aria-pressed={pipActive} title="Picture-in-Picture" className={cn('vox-press flex size-11 shrink-0 items-center justify-center rounded-full bg-black/55 text-white shadow-2xl shadow-black/40 ring-1 ring-white/10 backdrop-blur-2xl transition hover:bg-black/70 sm:size-12', pipActive && 'bg-white text-black hover:bg-white/90')}>
-          <Minimize2 className="size-5" />
-        </button>
-        <button type="button" onClick={() => setChatOpen(!chatOpen)} aria-label="Chat terenkripsi" aria-pressed={chatOpen} title="Chat terenkripsi" className={cn('relative flex size-11 shrink-0 items-center justify-center rounded-full bg-black/55 text-white shadow-2xl shadow-black/40 ring-1 ring-white/10 backdrop-blur-2xl transition hover:bg-black/70 sm:size-12', chatOpen && 'bg-white text-black hover:bg-white/90')}>
-          <MessageCircle className="size-5" />
-          {unreadCount > 0 && !chatOpen ? (
-            <span className="absolute -right-0.5 -top-0.5 flex size-5 items-center justify-center rounded-full bg-[#f02849] text-[10px] font-bold text-white">
-              {unreadCount > 9 ? '9+' : unreadCount}
-            </span>
-          ) : null}
-        </button>
       </div>
     </div>
   )

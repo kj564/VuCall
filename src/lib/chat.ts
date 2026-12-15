@@ -53,7 +53,13 @@ export type LocalMessage = {
   replyToId?: string
   replyToText?: string
   replyToFrom?: 'me' | 'peer'
+  /** Perangkat penerima menerima (belum tentu dibaca). */
   deliveredAt?: number | null
+  /** Penerima membaca. Pesan lokal lama tanpa field ini: deliveredAt
+   *  lama sebenarnya berarti dibaca (ack lama saat thread dibuka). */
+  readAt?: number | null
+  /** Kunci idempotency stabil per pesan antrean; sama di setiap retry. */
+  clientMessageId?: string
   status?: 'sending' | 'sent' | 'failed'
   /** Payload plaintext lokal untuk retry antrean keluar; tidak dikirim ke server. */
   retryPayload?: ChatPayload
@@ -62,7 +68,63 @@ export type LocalMessage = {
 
 export type ChatHistory = Record<string, LocalMessage[]>
 
-const HISTORY_KEY = 'vucall:chat-history:v1'
+export const LEGACY_HISTORY_KEY = 'vucall:chat-history:v1'
+const LEGACY_OWNER_KEY = 'vucall:chat-history:legacy-owner'
+const SESSION_KEY = 'vucall:session:v1'
+const LEGACY_IDENTITY_KEY = 'vucall:identity:v1'
+
+/** Riwayat lokal ter-scope per akun: akun lain di perangkat yang sama
+ *  tidak pernah membaca/mencampur riwayat plaintext akun ini. */
+export function historyStorageKey(ownerId: string): string {
+  return `vucall:chat-history:v2:${ownerId}`
+}
+
+function readStoredUserId(key: string): string | null {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(key) || 'null') as {
+      userId?: unknown
+      user?: { id?: unknown }
+    } | null
+    if (typeof parsed?.userId === 'string') return parsed.userId
+    if (typeof parsed?.user?.id === 'string') return parsed.user.id
+    return null
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Pemilik riwayat legacy (belum ter-scope) ditentukan SEKALI, saat modul
+ * pertama dimuat — sebelum login/logout apa pun di page-load ini mengubah
+ * sesi/identitas tersimpan. Urutan bukti: sesi aktif, lalu identitas
+ * perangkat terakhir. Bila tidak bisa ditentukan, riwayat legacy
+ * dikarantina ('unknown'): tidak ditampilkan ke akun mana pun daripada
+ * bocor ke akun yang salah. Riwayat server (ciphertext) tetap bisa
+ * disinkron ulang oleh pemilik aslinya.
+ */
+let legacyOwnerResolved: string | null | undefined
+export function legacyHistoryOwnerId(): string | null {
+  if (legacyOwnerResolved !== undefined) return legacyOwnerResolved
+  legacyOwnerResolved = null
+  try {
+    const marked = localStorage.getItem(LEGACY_OWNER_KEY)
+    if (marked) {
+      legacyOwnerResolved = marked === 'unknown' ? null : marked
+      return legacyOwnerResolved
+    }
+    if (!localStorage.getItem(LEGACY_HISTORY_KEY)) return null
+    const owner = readStoredUserId(SESSION_KEY) ?? readStoredUserId(LEGACY_IDENTITY_KEY)
+    localStorage.setItem(LEGACY_OWNER_KEY, owner ?? 'unknown')
+    legacyOwnerResolved = owner
+    return owner
+  } catch {
+    return null
+  }
+}
+// Tentukan pemilik legacy SEKARANG (modul pertama dimuat, sebelum
+// login/logout page-load ini mengubah sesi/identitas tersimpan).
+if (typeof window !== 'undefined') legacyHistoryOwnerId()
+
 export const MAX_ATTACHMENT_BYTES = 32 * 1024
 /** Cap lampiran ciphertext R2 (P3); plaintext sama besar minus tag AES-GCM. */
 export const MAX_REMOTE_ATTACHMENT_BYTES = 25 * 1024 * 1024
@@ -152,7 +214,7 @@ export function payloadPreview(payload: ChatPayload): string {
     case 'like':
       return payload.emoji || '👍'
     case 'reaction':
-      return `Bereaksi ${payload.emoji}`
+      return payload.emoji ? `Bereaksi ${payload.emoji}` : 'Reaksi dihapus'
     case 'attachment':
       return payload.mime.startsWith('image/')
         ? '📷 Foto'
@@ -168,6 +230,7 @@ export function localMessageFromPayload(
   payload: ChatPayload,
   ts: number,
   deliveredAt: number | null = null,
+  readAt: number | null = null,
 ): LocalMessage {
   const base: LocalMessage = {
     id,
@@ -177,11 +240,14 @@ export function localMessageFromPayload(
     ts,
     kind: payload.type,
     deliveredAt,
+    readAt,
     status: 'sent',
   }
   if (payload.type === 'like' && payload.emoji) base.emoji = payload.emoji
   if (payload.type === 'reaction') {
     base.targetId = payload.targetId
+    // emoji kosong = reaksi dihapus (toggle); tetap disimpan agar
+    // reaksi sebelumnya dari pengirim yang sama ikut terhapus.
     base.emoji = payload.emoji
   }
   if (payload.type === 'text' && payload.replyTo) {
@@ -204,79 +270,17 @@ export function localMessageFromPayload(
   return base
 }
 
-export function loadChatHistory(): ChatHistory {
-  try {
-    const parsed = JSON.parse(localStorage.getItem(HISTORY_KEY) || '{}') as unknown
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
-    const out: ChatHistory = {}
-    for (const [contactId, messages] of Object.entries(parsed as Record<string, unknown>)) {
-      if (!Array.isArray(messages)) continue
-      out[contactId] = messages.filter(
-        (message): message is LocalMessage =>
-          Boolean(message) &&
-          typeof message === 'object' &&
-          typeof (message as LocalMessage).id === 'string' &&
-          typeof (message as LocalMessage).text === 'string' &&
-          typeof (message as LocalMessage).ts === 'number' &&
-          ((message as LocalMessage).from === 'me' || (message as LocalMessage).from === 'peer'),
-      )
-    }
-    return out
-  } catch {
-    return {}
-  }
-}
-
-export function saveChatHistory(history: ChatHistory) {
-  try {
-    localStorage.setItem(HISTORY_KEY, JSON.stringify(history))
-  } catch {
-    // Storage quota/private mode: server ciphertext remains the source of truth.
-  }
-}
-
-export function upsertLocalMessage(
-  history: ChatHistory,
-  contactId: string,
+/** Keadaan tanda terima pesan keluar untuk UI (Messenger-style). */
+export function messageReceiptState(
   message: LocalMessage,
-): ChatHistory {
-  const existing = history[contactId] ?? []
-  const index = existing.findIndex((item) => item.id === message.id)
-  const messages =
-    index >= 0
-      ? existing.map((item, i) =>
-          i === index
-            ? {
-                ...item,
-                ...message,
-                clientKey: item.clientKey || message.clientKey || message.id,
-                retryPayload: message.status === 'sent' ? undefined : item.retryPayload,
-                retryAttempts: message.status === 'sent' ? undefined : item.retryAttempts,
-              }
-            : item,
-        )
-      : [...existing, message]
-  messages.sort((a, b) => a.ts - b.ts || a.id.localeCompare(b.id))
-  return { ...history, [contactId]: messages }
-}
-
-export function removeLocalMessage(
-  history: ChatHistory,
-  contactId: string,
-  messageId: string,
-): ChatHistory {
-  return {
-    ...history,
-    [contactId]: (history[contactId] ?? []).filter((message) => message.id !== messageId),
-  }
-}
-
-export function mergeChatHistory(a: ChatHistory, b: ChatHistory): ChatHistory {
-  let next = a
-  for (const [contactId, messages] of Object.entries(b)) {
-    for (const message of messages) next = upsertLocalMessage(next, contactId, message)
-  }
-  return next
+): 'sending' | 'failed' | 'sent' | 'delivered' | 'read' {
+  if (message.status === 'sending') return 'sending'
+  if (message.status === 'failed') return 'failed'
+  // readAt eksplisit menang; pesan lokal lama (readAt belum ada) memakai
+  // deliveredAt lama yang semantiknya memang "dibaca".
+  if (message.readAt || (message.readAt === undefined && message.deliveredAt)) return 'read'
+  if (message.deliveredAt) return 'delivered'
+  return 'sent'
 }
 
 export function formatConversationTime(timestamp: number): string {

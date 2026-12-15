@@ -92,8 +92,16 @@ export class Signaling {
   private room: string | null = null
   private myId = ''
   private pingTimer: ReturnType<typeof setInterval> | null = null
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null
   private closedByUs = false
   private reconnects = 0
+  // Generasi socket: event dari socket lama (digantikan reconnect/join ulang)
+  // tidak boleh memicu disconnect/reconnect palsu.
+  private socketGen = 0
+  private lastMessageAt = 0
+  // Sinyal WebRTC yang dibuat saat socket putus/menyambung: antre terbatas
+  // lalu kirim saat terbuka, bukan dibuang diam-diam (offer hilang = macet).
+  private outbox: Array<{ msg: Record<string, unknown>; at: number }> = []
   private reconnectDelayProvider: ((attempt: number) => number) | null = null
 
   constructor(handlers: SignalingHandlers) {
@@ -118,6 +126,9 @@ export class Signaling {
   }
 
   async joinRoom(room: string, _rejoin = false): Promise<JoinResult> {
+    if (this.room === room && this.ws && this.ws.readyState <= WebSocket.OPEN && !_rejoin) {
+      return { ok: this.connected, youAreCaller: false, roomId: room }
+    }
     this.room = room
     this.closedByUs = false
     const { token, user } = useAuthStore.getState()
@@ -140,8 +151,15 @@ export class Signaling {
           resolve(r)
         }
       }
+      // Tutup socket sebelumnya; generasinya membuat handler lamanya bisu.
+      const gen = ++this.socketGen
+      const previous = this.ws
+      if (previous && previous.readyState <= WebSocket.OPEN) {
+        try { previous.close() } catch { /* ignore */ }
+      }
       const ws = new WebSocket(signalingWsUrl(room, token))
       this.ws = ws
+      const isCurrent = () => gen === this.socketGen && this.ws === ws
 
       const timeout = setTimeout(() => {
         this.handlers.onError?.('Server sinyal belum merespons. Coba muat ulang atau gunakan jaringan lain.')
@@ -149,15 +167,31 @@ export class Signaling {
       }, 12000)
 
       ws.onopen = () => {
+        if (!isCurrent()) return
         this.reconnects = 0
+        this.lastMessageAt = Date.now()
         if (this.pingTimer) clearInterval(this.pingTimer)
         // Keepalive well inside typical NAT/WS idle windows; the DO uses
-        // hibernation so idle sockets cost ~nothing on Cloudflare.
-        this.pingTimer = setInterval(() => this.send({ kind: 'ping' }), 25000)
+        // hibernation so idle sockets cost ~nothing on Cloudflare. Bila pong
+        // berhenti >70 dtk socket dianggap half-open dan disambung ulang.
+        this.pingTimer = setInterval(() => {
+          if (Date.now() - this.lastMessageAt > 70_000) {
+            try { ws.close() } catch { /* ignore */ }
+            return
+          }
+          this.send({ kind: 'ping' })
+        }, 25000)
+        // Kirim antrean sinyal yang masih segar (<30 dtk).
+        const queued = this.outbox.splice(0)
+        for (const item of queued) {
+          if (Date.now() - item.at < 30_000) ws.send(JSON.stringify(item.msg))
+        }
         this.handlers.onConnect?.()
       }
 
       ws.onmessage = (event) => {
+        if (!isCurrent()) return
+        this.lastMessageAt = Date.now()
         let msg: WireMessage
         try {
           msg = JSON.parse(String(event.data)) as WireMessage
@@ -184,7 +218,11 @@ export class Signaling {
             if (msg.from) this.handlers.onPeerLeft?.({ from: msg.from })
             break
           case 'signal':
-            if (msg.from && msg.type) {
+            if (
+              msg.from &&
+              msg.type &&
+              ['offer', 'answer', 'ice', 'renegotiate-request', 'reaction', 'typing'].includes(msg.type)
+            ) {
               this.handlers.onSignal?.({ type: msg.type, data: msg.data, from: msg.from })
             }
             break
@@ -218,6 +256,7 @@ export class Signaling {
       }
 
       ws.onerror = () => {
+        if (!isCurrent()) return
         clearTimeout(timeout)
         if (!settled) {
           this.handlers.onError?.('Tidak dapat terhubung ke server sinyal. Periksa internet atau coba lagi.')
@@ -226,6 +265,7 @@ export class Signaling {
       }
 
       ws.onclose = () => {
+        if (!isCurrent()) return
         clearTimeout(timeout)
         if (this.pingTimer) {
           clearInterval(this.pingTimer)
@@ -235,19 +275,32 @@ export class Signaling {
         settle({ ok: false, youAreCaller: false, roomId: room })
         // Reconnect with backoff while the call screen is still open; the
         // DO replaces our previous socket and preserves the caller role.
-        if (!this.closedByUs && this.room === room && this.reconnects < 5) {
+        if (!this.closedByUs && this.room === room && this.reconnects < 8) {
           this.reconnects += 1
           const delay = this.reconnectDelayProvider?.(this.reconnects) ?? Math.min(1000 * 2 ** this.reconnects, 15000)
-          setTimeout(() => {
+          if (this.reconnectTimer) clearTimeout(this.reconnectTimer)
+          this.reconnectTimer = setTimeout(() => {
+            this.reconnectTimer = null
             if (!this.closedByUs && this.room === room) void this.joinRoom(room, true)
           }, delay)
+        } else if (!this.closedByUs && this.room === room) {
+          this.handlers.onError?.('Koneksi sinyal terputus berulang kali. Periksa internet lalu coba lagi.')
         }
       }
     })
   }
 
   private send(msg: Record<string, unknown>) {
-    if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify(msg))
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify(msg))
+      return
+    }
+    // Hanya sinyal panggilan yang diantre; chat/typing basi tidak berguna
+    // dan chat punya jalur penyimpanan API sendiri.
+    if (msg.kind === 'signal' && !this.closedByUs && this.room) {
+      if (this.outbox.length >= 120) this.outbox.shift()
+      this.outbox.push({ msg, at: Date.now() })
+    }
   }
 
   sendSignal(type: SignalType, data: unknown) {
@@ -267,15 +320,24 @@ export class Signaling {
 
   leaveRoom() {
     this.closedByUs = true
-    this.send({ kind: 'leave' })
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ kind: 'leave' }))
+    }
+    this.outbox = []
   }
 
   disconnect() {
     this.closedByUs = true
+    this.socketGen += 1
     if (this.pingTimer) {
       clearInterval(this.pingTimer)
       this.pingTimer = null
     }
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer)
+      this.reconnectTimer = null
+    }
+    this.outbox = []
     this.ws?.close()
     this.ws = null
     this.room = null
