@@ -9,6 +9,7 @@ export default defineConfig(async () => {
         wrangler: { configPath: "./wrangler.toml" },
         miniflare: {
           bindings: { TEST_MIGRATIONS: migrations },
+          r2Buckets: ["ATTACHMENTS"],
         },
       }),
     ],
